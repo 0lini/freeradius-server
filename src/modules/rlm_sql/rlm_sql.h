@@ -98,9 +98,10 @@ typedef struct {
 	char const		*connect_query;			//!< Query executed after establishing
 								//!< new connection.
 
-	bool			prepared;			//!< Run the queries from the module configuration
-								///< as prepared queries, passing expansions as
-								///< parameters instead of escaping them.
+	bool			prepared;			//!< Run queries as prepared queries, passing
+								///< expansions as parameters instead of escaping
+								///< them.  Not configurable, it's set when the
+								///< driver has #RLM_SQL_PREPARED_QUERIES.
 
 	char const		*query_number_attribute;	//!< Name of the attribute to populate with the
 								///< query number which succeeded when running a

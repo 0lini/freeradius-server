@@ -65,7 +65,6 @@ static const conf_parser_t module_config[] = {
 	{ FR_CONF_OFFSET("read_profiles", rlm_sql_config_t, read_profiles), .dflt = "yes" },
 	{ FR_CONF_OFFSET("open_query", rlm_sql_config_t, connect_query) },
 	{ FR_CONF_OFFSET("query_number_attribute", rlm_sql_config_t, query_number_attribute) },
-	{ FR_CONF_OFFSET("prepared_queries", rlm_sql_config_t, prepared), .dflt = "no" },
 
 	{ FR_CONF_OFFSET("safe_characters", rlm_sql_config_t, allowed_chars), .dflt = "@abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_: /" },
 
@@ -280,6 +279,12 @@ int submodule_parse(TALLOC_CTX *ctx, void *out, void *parent, CONF_ITEM *ci, con
 
 	mi = talloc_get_type_abort(*((void **)out), module_instance_t);
 	inst->driver = (rlm_sql_driver_t const *)mi->exported; /* Public symbol exported by the submodule */
+
+	/*
+	 *	If the driver can run prepared queries, then that's how
+	 *	all queries are run.  It isn't an option.
+	 */
+	inst->config.prepared = (inst->driver->flags & RLM_SQL_PREPARED_QUERIES) != 0;
 
 	return 0;
 }
@@ -2259,14 +2264,6 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 	inst->query_alloc	= fr_sql_query_alloc;
 	inst->query_push	= sql_query_push;
 	inst->query_expanded	= sql_query_expanded;
-
-	/*
-	 *	Prepared queries need the driver to send the parameters separately.
-	 */
-	if (inst->config.prepared && !(inst->driver->flags & RLM_SQL_PREPARED_QUERIES)) {
-		cf_log_err(conf, "The %s driver does not support \"prepared_queries\"", inst->driver_submodule->name);
-		return -1;
-	}
 
 	/*
 	 *	Either use the module specific escape function
