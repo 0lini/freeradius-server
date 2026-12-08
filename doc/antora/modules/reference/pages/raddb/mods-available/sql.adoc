@@ -141,51 +141,54 @@ Per-section logging can be disabled by setting "logfile = ''"
 query_timeout:: Set the maximum query duration for `cassandra` and
 `unixodbc`
 
-prepared_queries:: Run queries as prepared queries.
+Prepared queries::
 
-Normally each expansion in a query is escaped, and the result is
-sent to the database as text, which the database has to parse and
-plan every time.
+Drivers which support it run every query as a prepared query.
+Currently that is the `postgresql` driver.  It is not an option:
+the driver never sends a query to the database as text with values
+in it.
 
-When this is set to `yes`, the text of the query is sent to the
-database once for each connection, as a prepared statement.  The
-expansions are sent separately as parameters each time the query is
-run.  The database does less work for each query, and as the
-parameters are never parsed as SQL, no value in a packet can change
-the meaning of a query.
+The text of the query is sent to the database once for each
+connection, as a prepared statement.  The expansions are sent
+separately as parameters each time the query is run.  The database
+does less work for each query, and as the parameters are never
+parsed as SQL, no value in a packet can change the meaning of a
+query.
 
-Queries do not need to be rewritten.  An expansion in quotes, e.g.
-`username = '%{SQL-User-Name}'`, becomes a parameter, as does a
-number which is not in quotes.  There are some restrictions:
+This applies to the queries which are in the module configuration,
+to queries passed to `%sql()`, `%sql.fetch()`, `%sql.modify()` and
+`map sql`, and to the queries of the `sqlcounter` and `sqlippool`
+modules which use this instance.
 
-* It is only supported by the `postgresql` driver.
-* It applies to the queries which are in the module configuration,
-  i.e. authorization, group membership, `accounting` and `send`, to
-  queries passed to `%sql()`, `%sql.fetch()`, `%sql.modify()` and
-  `map sql`, and to the queries of the `sqlcounter` and `sqlippool`
-  modules which use this instance.  The `begin` and `commit` queries
-  of `sqlippool` are still sent as text.
-* Attributes which were assigned from a fixed string in the
-  configuration are trusted and are part of the query text, as they
-  are when queries are not prepared.
+Queries are written the same way for every driver.  An expansion in
+quotes, e.g. `username = '%{SQL-User-Name}'`, becomes a parameter,
+as does a number which is not in quotes.  There are some
+restrictions:
+
 * An expansion cannot be a part of the SQL itself, such as a table
   name or a keyword.  To allow that, wrap the expansion in
   `%sql.safe(...)`, making sure that it cannot contain anything
   from a packet.  Each different value is then a different
   statement.
+* Attributes which were assigned from a fixed string in the
+  configuration are trusted and are part of the query text, as they
+  are for the other drivers.
 * An expansion in quotes is given the type the database expects at
   that point in the query.  Where there isn't one, e.g.
   `INTERVAL '%{...}'`, add a cast instead: `'%{...}'::interval`.
+* A query is one statement.  Multiple statements separated by `;`
+  cannot be prepared, and are rejected by the database.  That
+  includes `open_query`.
 * If an attribute in a query is missing from the request, the
   statement is different from the one when it is present.  Up to 256
-  statements are prepared on each connection, after which queries
-  are still sent with parameters, but are not prepared.
+  statements are prepared on each connection, after which the one
+  which was used longest ago is deallocated to make room.
+* The `begin` and `commit` queries of `sqlippool` are prepared as
+  they are after expansion, so should not contain expansions.
 * Queries written to `logfile` contain the placeholders (`$1`,
   `$2`, ...) and not the values.
 * Connection poolers which share a database session between
   clients need to support prepared statements.
-
-Default is `no`.
 
 pool { ... }::
 
@@ -368,7 +371,6 @@ sql {
 #	read_profiles = yes
 #	logfile = ${logdir}/sqllog.sql
 #	query_timeout = 5
-#	prepared_queries = no
 	pool {
 		start = 0
 		min = 1
