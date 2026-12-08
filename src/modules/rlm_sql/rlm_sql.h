@@ -98,6 +98,10 @@ typedef struct {
 	char const		*connect_query;			//!< Query executed after establishing
 								//!< new connection.
 
+	bool			prepared;			//!< Run the queries from the module configuration
+								///< as prepared queries, passing expansions as
+								///< parameters instead of escaping them.
+
 	char const		*query_number_attribute;	//!< Name of the attribute to populate with the
 								///< query number which succeeded when running a
 								///< series of redundant queries.
@@ -140,6 +144,12 @@ typedef struct {
 	trunk_connection_t	*tconn;				//!< Trunk connection this query is being run on.
 	trunk_request_t		*treq;				//!< Trunk request for this query.
 	fr_value_box_t const	*query;				//!< The query to run.  The box outlives the query context.
+	char const		**params;			//!< Parameters for a prepared query.  A talloc array of
+								///< talloc'd strings, which outlives the query context.
+								///< When set, #query is a statement which refers to the
+								///< parameters as $1..$n and only drivers which set
+								///< #RLM_SQL_PREPARED_QUERIES will be asked to run it.
+								///< NULL for a plain text query.
 	fr_sql_query_type_t	type;				//!< Type of query.
 	fr_sql_query_status_t	status;				//!< Status of the query.
 	sql_rcode_t		rcode;				//!< Result code.
@@ -153,6 +163,7 @@ typedef struct {
 	TALLOC_CTX		*ctx;				//!< To allocate map entries in.
 	rlm_sql_t const		*inst;				//!< Module instance data.
 	fr_value_box_t		*query;				//!< Query string used for fetching pairs.
+	char const		**params;			//!< Parameters if #query is a prepared query.
 	fr_sql_query_t		*query_ctx;			//!< Query context.
 	fr_dict_attr_t const	*list;				//!< Default list for pair evaluation.
 	map_list_t		*out;				//!< List to append entries to.
@@ -171,6 +182,8 @@ extern size_t sql_rcode_table_len;
 #define RLM_SQL_RCODE_FLAGS_ALT_QUERY	1			//!< Can distinguish between other errors and those
 								//!< resulting from a unique key violation.
 #define RLM_SQL_MULTI_QUERY_CONN	2			//!< Can support multiple queries on a single connection.
+#define RLM_SQL_PREPARED_QUERIES	4			//!< Can run queries which have fr_sql_query_t.params set,
+								//!< as prepared queries with $1..$n placeholders.
 
 /** Retrieve errors from the last query operation
  *
@@ -243,6 +256,11 @@ struct sql_inst {
 	unlang_function_with_result_t	fetch_row;
 
 	fr_sql_query_t			*(*query_alloc)(TALLOC_CTX *ctx, rlm_sql_t const *inst, request_t *request, trunk_t *trunk, fr_value_box_t const *query, fr_sql_query_type_t type);
+	int				(*query_push)(TALLOC_CTX *ctx, unlang_result_t *p_result, fr_value_box_list_t *out,
+						      request_t *request, rlm_sql_t const *inst, tmpl_t const *vpt);
+	fr_value_box_t			*(*query_expanded)(TALLOC_CTX *ctx, char const ***params, rlm_sql_t const *inst,
+							   request_t *request, unlang_result_t const *result,
+							   fr_value_box_list_t *list);
 
 	char const			*name;			//!< Module instance name.
 	fr_dict_attr_t const		*group_da;		//!< Group dictionary attribute.
@@ -258,6 +276,10 @@ unlang_action_t rlm_sql_trunk_query(unlang_result_t *p_result, request_t *reques
 unlang_action_t rlm_sql_fetch_row(unlang_result_t *p_result, request_t *request, void *uctx);
 void		rlm_sql_print_error(rlm_sql_t const *inst, request_t *request, fr_sql_query_t *query_ctx, bool force_debug);
 fr_sql_query_t *fr_sql_query_alloc(TALLOC_CTX *ctx, rlm_sql_t const *inst, request_t *request, trunk_t *trunk, fr_value_box_t const *query, fr_sql_query_type_t type);
+fr_value_box_t	*sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql_t const *inst, request_t *request, fr_value_box_list_t *list);
+int		sql_query_push(TALLOC_CTX *ctx, unlang_result_t *p_result, fr_value_box_list_t *out, request_t *request, rlm_sql_t const *inst, tmpl_t const *vpt) CC_HINT(nonnull);
+fr_value_box_t	*sql_query_expanded(TALLOC_CTX *ctx, char const ***params, rlm_sql_t const *inst, request_t *request, unlang_result_t const *result, fr_value_box_list_t *list) CC_HINT(nonnull);
+void		sql_query_rules_prepared(tmpl_rules_t *rules, rlm_sql_t const *inst, call_env_parser_t const *rule) CC_HINT(nonnull);
 
 /*
  *	sql_state.c

@@ -66,8 +66,9 @@ typedef struct {
 /**  Call environment used by all other module methods
  */
 typedef struct {
-	fr_value_box_t	free;			//!< SQL query to clear other offered IPs.  Only used in "update" method.
-	fr_value_box_t	update;			//!< SQL query to update an IP record.
+	tmpl_t		*free;			//!< tmpl to expand as query to clear other offered IPs.
+						///< Only used in "update" method.
+	tmpl_t		*update;		//!< tmpl to expand as query to update an IP record.
 } ippool_common_call_env_t;
 
 /** Current step in IP allocation state machine
@@ -98,17 +99,31 @@ typedef struct {
 	trunk_t			*trunk;		//!< Trunk connection for queries.
 	rlm_sql_t const		*sql;		//!< SQL module instance.
 	fr_value_box_list_t	values;		//!< Where to put the expanded queries ready for execution.
+	unlang_result_t		expand_result;	//!< Whether the last query was expanded.
 	fr_value_box_t		*query;		//!< Current query being run.
 	fr_sql_query_t		*query_ctx;	//!< Query context for allocation queries.
 	rlm_rcode_t		rcode;		//!< Result code to return after running "commit".
 } ippool_alloc_ctx_t;
 
+/** Current step in IP update / release
+ */
+typedef enum {
+	IPPOOL_COMMON_FREE = 0,			//!< Expanding the "free" query
+	IPPOOL_COMMON_FREE_RUN,			//!< Run the "free" query
+	IPPOOL_COMMON_UPDATE,			//!< Expanding the "update" query
+	IPPOOL_COMMON_UPDATE_RUN,		//!< Run the "update" query
+} ippool_common_status_t;
+
 /** Resume context for IP update / release
  */
 typedef struct {
 	request_t			*request;	//!< Current request.
+	ippool_common_status_t		status;		//!< Status of the update.
 	ippool_common_call_env_t	*env;		//!< Call environment for the update.
 	rlm_sql_t const			*sql;		//!< SQL module instance.
+	fr_value_box_list_t		values;		//!< Where to put the expanded queries ready for execution.
+	unlang_result_t			expand_result;	//!< Whether the last query was expanded.
+	fr_value_box_t			*query;		//!< Current query being run.
 	fr_sql_query_t			*query_ctx;	//!< Query context for allocation queries.
 } ippool_common_ctx_t;
 
@@ -226,10 +241,11 @@ static int sqlippool_alloc_ctx_free(ippool_alloc_ctx_t *to_free)
 }
 
 #define REPEAT_MOD_ALLOC_RESUME if (unlang_module_yield(request, mod_alloc_resume, NULL, FR_SIGNAL_NONE, mctx->rctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL
-#define SUBMIT_QUERY(_query, _new_status, _type, _function) do { \
+#define SUBMIT_QUERY(_query, _params, _new_status, _type, _function) do { \
 	alloc_ctx->status = _new_status; \
 	REPEAT_MOD_ALLOC_RESUME; \
 	query_ctx->query = _query; \
+	query_ctx->params = _params; \
 	query_ctx->type = _type; \
 	query_ctx->status = SQL_QUERY_PREPARED; \
 	alloc_ctx->query = query; \
@@ -254,7 +270,9 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 	size_t			allocation_len = 0;
 	char			allocation[FR_MAX_STRING_LEN];
 	rlm_sql_t const		*sql = alloc_ctx->sql;
-	fr_value_box_t		*query = fr_value_box_list_pop_head(&alloc_ctx->values);
+	char const		**params;
+	fr_value_box_t		*query = sql->query_expanded(alloc_ctx, &params, sql, request,
+							     &alloc_ctx->expand_result, &alloc_ctx->values);
 	fr_sql_query_t		*query_ctx = alloc_ctx->query_ctx;
 
 	/*
@@ -283,7 +301,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		if (env->existing) {
 			alloc_ctx->status = IPPOOL_ALLOC_EXISTING;
 			REPEAT_MOD_ALLOC_RESUME;
-			if (unlang_tmpl_push(alloc_ctx, NULL, &alloc_ctx->values, request, env->existing, NULL, UNLANG_SUB_FRAME) < 0) {
+			if (sql->query_push(alloc_ctx, &alloc_ctx->expand_result, &alloc_ctx->values, request, sql, env->existing) < 0) {
 			error:
 				talloc_free(alloc_ctx);
 				RETURN_UNLANG_FAIL;
@@ -293,7 +311,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		goto expand_requested;
 
 	case IPPOOL_ALLOC_EXISTING:
-		if (query && query->vb_length) SUBMIT_QUERY(query, IPPOOL_ALLOC_EXISTING_RUN, SQL_QUERY_SELECT, select);
+		if (query && query->vb_length) SUBMIT_QUERY(query, params, IPPOOL_ALLOC_EXISTING_RUN, SQL_QUERY_SELECT, select);
 		goto expand_requested;
 
 	case IPPOOL_ALLOC_EXISTING_RUN:
@@ -310,13 +328,13 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		if (env->requested && (env->requested_address.type != FR_TYPE_NULL)) {
 			alloc_ctx->status = IPPOOL_ALLOC_REQUESTED;
 			REPEAT_MOD_ALLOC_RESUME;
-			if (unlang_tmpl_push(alloc_ctx, NULL, &alloc_ctx->values, request, env->requested, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+			if (sql->query_push(alloc_ctx, &alloc_ctx->expand_result, &alloc_ctx->values, request, sql, env->requested) < 0) goto error;
 			return UNLANG_ACTION_PUSHED_CHILD;
 		}
 		goto expand_find;
 
 	case IPPOOL_ALLOC_REQUESTED:
-		if (query && query->vb_length) SUBMIT_QUERY(query, IPPOOL_ALLOC_REQUESTED_RUN, SQL_QUERY_SELECT, select);
+		if (query && query->vb_length) SUBMIT_QUERY(query, params, IPPOOL_ALLOC_REQUESTED_RUN, SQL_QUERY_SELECT, select);
 
 		goto expand_find;
 
@@ -333,11 +351,11 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		 */
 		alloc_ctx->status = IPPOOL_ALLOC_FIND;
 		REPEAT_MOD_ALLOC_RESUME;
-		if (unlang_tmpl_push(alloc_ctx, NULL, &alloc_ctx->values, request, env->find, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+		if (sql->query_push(alloc_ctx, &alloc_ctx->expand_result, &alloc_ctx->values, request, sql, env->find) < 0) goto error;
 		return UNLANG_ACTION_PUSHED_CHILD;
 
 	case IPPOOL_ALLOC_FIND:
-		if (query && query->vb_length) SUBMIT_QUERY(query, IPPOOL_ALLOC_FIND_RUN, SQL_QUERY_SELECT, select);
+		if (query && query->vb_length) SUBMIT_QUERY(query, params, IPPOOL_ALLOC_FIND_RUN, SQL_QUERY_SELECT, select);
 		RETURN_UNLANG_FAIL;
 
 	case IPPOOL_ALLOC_FIND_RUN:
@@ -352,7 +370,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		 *  Nothing found
 		 */
 		if ((env->commit.type == FR_TYPE_STRING) &&
-		    env->commit.vb_length) SUBMIT_QUERY(&env->commit, IPPOOL_ALLOC_NO_ADDRESS, SQL_QUERY_OTHER, query);
+		    env->commit.vb_length) SUBMIT_QUERY(&env->commit, NULL, IPPOOL_ALLOC_NO_ADDRESS, SQL_QUERY_OTHER, query);
 		FALL_THROUGH;
 
 	case IPPOOL_ALLOC_NO_ADDRESS:
@@ -365,7 +383,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		if (env->pool_check) {
 			alloc_ctx->status = IPPOOL_ALLOC_POOL_CHECK;
 			REPEAT_MOD_ALLOC_RESUME;
-			if (unlang_tmpl_push(alloc_ctx, NULL, &alloc_ctx->values, request, env->pool_check, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+			if (sql->query_push(alloc_ctx, &alloc_ctx->expand_result, &alloc_ctx->values, request, sql, env->pool_check) < 0) goto error;
 			return UNLANG_ACTION_PUSHED_CHILD;
 		}
 	no_address:
@@ -406,7 +424,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		if (env->update) {
 			alloc_ctx->status = IPPOOL_ALLOC_UPDATE;
 			REPEAT_MOD_ALLOC_RESUME;
-			if (unlang_tmpl_push(alloc_ctx, NULL, &alloc_ctx->values, request, env->update, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+			if (sql->query_push(alloc_ctx, &alloc_ctx->expand_result, &alloc_ctx->values, request, sql, env->update) < 0) goto error;
 			return UNLANG_ACTION_PUSHED_CHILD;
 		}
 
@@ -418,7 +436,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		 *	Ok, so the allocate-find query found nothing ...
 		 *	Let's check if the pool exists at all
 		 */
-		if (query && query->vb_length) SUBMIT_QUERY(query, IPPOOL_ALLOC_POOL_CHECK_RUN, SQL_QUERY_SELECT, select);
+		if (query && query->vb_length) SUBMIT_QUERY(query, params, IPPOOL_ALLOC_POOL_CHECK_RUN, SQL_QUERY_SELECT, select);
 		goto no_address;
 
 	case IPPOOL_ALLOC_POOL_CHECK_RUN:
@@ -449,7 +467,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 		RETURN_UNLANG_NOOP;
 
 	case IPPOOL_ALLOC_UPDATE:
-		if (query && query->vb_length) SUBMIT_QUERY(query, IPPOOL_ALLOC_UPDATE_RUN, SQL_QUERY_OTHER, query);
+		if (query && query->vb_length) SUBMIT_QUERY(query, params, IPPOOL_ALLOC_UPDATE_RUN, SQL_QUERY_OTHER, query);
 
 		goto finish;
 
@@ -459,7 +477,7 @@ static unlang_action_t mod_alloc_resume(unlang_result_t *p_result, module_ctx_t 
 
 	finish:
 		if ((env->commit.type == FR_TYPE_STRING) &&
-		    env->commit.vb_length) SUBMIT_QUERY(&env->commit, IPPOOL_ALLOC_COMMIT_RUN, SQL_QUERY_OTHER, query);
+		    env->commit.vb_length) SUBMIT_QUERY(&env->commit, NULL, IPPOOL_ALLOC_COMMIT_RUN, SQL_QUERY_OTHER, query);
 
 		FALL_THROUGH;
 
@@ -515,6 +533,7 @@ static unlang_action_t CC_HINT(nonnull) mod_alloc(unlang_result_t *p_result, mod
 		.trunk = thread->trunk,
 		.sql = inst->sql,
 		.request = request,
+		.expand_result = UNLANG_RESULT_RCODE(RLM_MODULE_OK),
 	};
 	talloc_set_destructor(alloc_ctx, sqlippool_alloc_ctx_free);
 
@@ -545,64 +564,121 @@ static unlang_action_t CC_HINT(nonnull) mod_alloc(unlang_result_t *p_result, mod
 	return UNLANG_ACTION_CALCULATE_RESULT;
 }
 
-/** Resume function called after mod_common "update" query has completed
+/** Run a query which has been expanded for mod_common
+ *
+ * @param p_result	Where to write the result of running the query, or NULL to discard it.
+ * @param request	Current request.
+ * @param common_ctx	Current update / release context.
+ * @param status	to move to.
+ * @param query		to run.
+ * @param params	Parameters for the query, if it is a prepared query.
+ * @return One of the UNLANG_ACTION_* values.
  */
-static unlang_action_t mod_common_update_resume(unlang_result_t *p_result, module_ctx_t const *mctx, UNUSED request_t *request)
+static unlang_action_t mod_common_submit(unlang_result_t *p_result, request_t *request, ippool_common_ctx_t *common_ctx,
+					 ippool_common_status_t status, fr_value_box_t *query, char const **params)
 {
-	ippool_common_ctx_t	*common_ctx = talloc_get_type_abort(mctx->rctx, ippool_common_ctx_t);
-	fr_sql_query_t		*query_ctx = common_ctx->query_ctx;
-	rlm_sql_t const		*sql = common_ctx->sql;
-	int			affected = 0;
+	fr_sql_query_t	*query_ctx = common_ctx->query_ctx;
 
-	switch (p_result->rcode) {
-	case RLM_MODULE_USER_SECTION_REJECT:
-		return UNLANG_ACTION_CALCULATE_RESULT;
+	common_ctx->status = status;
+	common_ctx->query = query;
 
-	default:
-		break;
-	}
-
-	affected = sql->driver->sql_affected_rows(query_ctx, &sql->config);
-
-	talloc_free(common_ctx);
-
-	if (affected > 0) RETURN_UNLANG_UPDATED;
-	RETURN_UNLANG_NOTFOUND;
-}
-
-/** Resume function called after mod_common "free" query has completed
- */
-static unlang_action_t mod_common_free_resume(unlang_result_t *p_result, module_ctx_t const *mctx, request_t *request)
-{
-	ippool_common_ctx_t	*common_ctx = talloc_get_type_abort(mctx->rctx, ippool_common_ctx_t);
-	fr_sql_query_t		*query_ctx = common_ctx->query_ctx;
-	rlm_sql_t const		*sql = common_ctx->sql;
-
-	switch (p_result->rcode) {
-	case RLM_MODULE_USER_SECTION_REJECT:
-		return UNLANG_ACTION_CALCULATE_RESULT;
-
-	default:
-		break;
-	}
-	if (common_ctx->env->update.type != FR_TYPE_STRING) RETURN_UNLANG_NOOP;
-
-	sql->driver->sql_finish_query(query_ctx, &sql->config);
-
-	if (unlikely(unlang_module_yield(request, mod_common_update_resume, NULL, FR_SIGNAL_NONE, common_ctx) != UNLANG_ACTION_YIELD)) {
-		talloc_free(common_ctx);
-		RETURN_UNLANG_FAIL;
-	}
-
-	common_ctx->query_ctx->query = &common_ctx->env->update;
+	query_ctx->query = query;
+	query_ctx->params = params;
 	query_ctx->status = SQL_QUERY_PREPARED;
-	return unlang_function_push_with_result(/* mod_common_update_resume uses frame rcode */p_result,
+
+	return unlang_function_push_with_result(p_result,
 						request,
-						sql->query,
+						common_ctx->sql->query,
 						NULL,
 						NULL, FR_SIGNAL_NONE,
 						UNLANG_SUB_FRAME,
 						query_ctx);
+}
+
+/** Resume function called after each query used by mod_common is expanded or run
+ *
+ * There is an optional "free" query, then an "update" query.  Each is expanded, and
+ * then run.  The result of the module call is whether the "update" query changed anything.
+ *
+ * @param p_result	Result of the update / release.
+ * @param mctx		Current update / release context.
+ * @param request	Current request.
+ * @return One of the UNLANG_ACTION_* values.
+ */
+static unlang_action_t mod_common_resume(unlang_result_t *p_result, module_ctx_t const *mctx, request_t *request)
+{
+	ippool_common_ctx_t		*common_ctx = talloc_get_type_abort(mctx->rctx, ippool_common_ctx_t);
+	ippool_common_call_env_t	*env = common_ctx->env;
+	fr_sql_query_t			*query_ctx = common_ctx->query_ctx;
+	rlm_sql_t const			*sql = common_ctx->sql;
+	char const			**params;
+	fr_value_box_t			*query = sql->query_expanded(common_ctx, &params, sql, request,
+								     &common_ctx->expand_result, &common_ctx->values);
+	int				affected = 0;
+
+	switch (p_result->rcode) {
+	case RLM_MODULE_USER_SECTION_REJECT:
+		return UNLANG_ACTION_CALCULATE_RESULT;
+
+	default:
+		break;
+	}
+
+	switch (common_ctx->status) {
+	case IPPOOL_COMMON_FREE:
+		if (query && query->vb_length) {
+			if (unlikely(unlang_module_yield(request, mod_common_resume, NULL, FR_SIGNAL_NONE,
+							 common_ctx) != UNLANG_ACTION_YIELD)) goto error;
+
+			return mod_common_submit(/* discard, the "free" query is allowed to fail */ NULL,
+						 request, common_ctx, IPPOOL_COMMON_FREE_RUN, query, params);
+		}
+		goto expand_update;
+
+	case IPPOOL_COMMON_FREE_RUN:
+		sql->driver->sql_finish_query(query_ctx, &sql->config);
+		TALLOC_FREE(common_ctx->query);
+
+	expand_update:
+		if (!env->update) {
+		noop:
+			talloc_free(common_ctx);
+			RETURN_UNLANG_NOOP;
+		}
+
+		common_ctx->status = IPPOOL_COMMON_UPDATE;
+		if (unlikely(unlang_module_yield(request, mod_common_resume, NULL, FR_SIGNAL_NONE,
+						 common_ctx) != UNLANG_ACTION_YIELD)) goto error;
+		if (sql->query_push(common_ctx, &common_ctx->expand_result, &common_ctx->values, request, sql,
+				    env->update) < 0) {
+		error:
+			talloc_free(common_ctx);
+			RETURN_UNLANG_FAIL;
+		}
+		return UNLANG_ACTION_PUSHED_CHILD;
+
+	case IPPOOL_COMMON_UPDATE:
+		if (!query || !query->vb_length) goto noop;
+
+		if (unlikely(unlang_module_yield(request, mod_common_resume, NULL, FR_SIGNAL_NONE,
+						 common_ctx) != UNLANG_ACTION_YIELD)) goto error;
+
+		return mod_common_submit(p_result, request, common_ctx, IPPOOL_COMMON_UPDATE_RUN, query, params);
+
+	case IPPOOL_COMMON_UPDATE_RUN:
+		affected = sql->driver->sql_affected_rows(query_ctx, &sql->config);
+
+		talloc_free(common_ctx);
+
+		if (affected > 0) RETURN_UNLANG_UPDATED;
+		RETURN_UNLANG_NOTFOUND;
+	}
+
+	/*
+	 *	All return paths are handled within the switch statement.
+	 */
+	fr_assert(0);
+	RETURN_UNLANG_FAIL;
 }
 
 /** Common function used by module methods which perform an optional "free" then "update"
@@ -619,14 +695,16 @@ static unlang_action_t CC_HINT(nonnull) mod_common(unlang_result_t *p_result, mo
 	rlm_sql_thread_t		*thread = talloc_get_type_abort(module_thread(sql->mi)->data, rlm_sql_thread_t);
 	ippool_common_ctx_t		*common_ctx = NULL;
 
-	if ((env->free.type != FR_TYPE_STRING) && (env->update.type != FR_TYPE_STRING)) RETURN_UNLANG_NOOP;
+	if (!env->free && !env->update) RETURN_UNLANG_NOOP;
 
 	MEM(common_ctx = talloc(unlang_interpret_frame_talloc_ctx(request), ippool_common_ctx_t));
 	*common_ctx = (ippool_common_ctx_t) {
 		.request = request,
 		.env = env,
 		.sql = sql,
+		.expand_result = UNLANG_RESULT_RCODE(RLM_MODULE_OK),
 	};
+	fr_value_box_list_init(&common_ctx->values);
 
 	MEM(common_ctx->query_ctx = sql->query_alloc(common_ctx, sql, request, thread->trunk, NULL, SQL_QUERY_OTHER));
 
@@ -634,35 +712,19 @@ static unlang_action_t CC_HINT(nonnull) mod_common(unlang_result_t *p_result, mo
 	 *  An optional query which can be used to tidy up before updates
 	 *  primarily intended for multi-server setups sharing a common database
 	 *  allowing for tidy up of multiple offered addresses in a DHCP context.
+	 *
+	 *  If there isn't one, then go straight to the "update" query.
 	 */
-	if (env->free.type == FR_TYPE_STRING) {
-		common_ctx->query_ctx->query = &env->free;
-		if (unlikely(unlang_module_yield(request, mod_common_free_resume, NULL, FR_SIGNAL_NONE, common_ctx) != UNLANG_ACTION_YIELD)) {
-			talloc_free(common_ctx);
-			RETURN_UNLANG_FAIL;
-		}
-		return unlang_function_push_with_result(/* mod_common_free_resume looks at frame result */ NULL,
-							request,
-							sql->query,
-							NULL,
-							NULL, FR_SIGNAL_NONE,
-							UNLANG_SUB_FRAME,
-							common_ctx->query_ctx);
-	}
+	common_ctx->status = env->free ? IPPOOL_COMMON_FREE : IPPOOL_COMMON_UPDATE;
 
-	common_ctx->query_ctx->query = &env->update;
-
-	if (unlikely(unlang_module_yield(request, mod_common_update_resume, NULL, FR_SIGNAL_NONE, common_ctx) != UNLANG_ACTION_YIELD)) {
+	if (unlikely(unlang_module_yield(request, mod_common_resume, NULL, FR_SIGNAL_NONE, common_ctx) != UNLANG_ACTION_YIELD) ||
+	    (sql->query_push(common_ctx, &common_ctx->expand_result, &common_ctx->values, request, sql,
+			     env->free ? env->free : env->update) < 0)) {
 		talloc_free(common_ctx);
 		RETURN_UNLANG_FAIL;
 	}
-	return unlang_function_push_with_result(/* mod_common_update_resume looks at frame result */ p_result,
-						request,
-						sql->query,
-						NULL,
-						NULL, FR_SIGNAL_NONE,
-						UNLANG_SUB_FRAME,
-						common_ctx->query_ctx);
+
+	return UNLANG_ACTION_PUSHED_CHILD;
 }
 
 /** Call SQL module box_escape_func to escape tainted values
@@ -684,7 +746,7 @@ static int sqlippool_box_escape(fr_value_box_t *vb, void *uctx)
  * are dependent on the driver used by a given module instance.
  */
 static int sqlippool_call_env_parse(TALLOC_CTX *ctx, void *out, tmpl_rules_t const *t_rules, CONF_ITEM *ci,
-				    call_env_ctx_t const *cec, UNUSED call_env_parser_t const *rule)
+				    call_env_ctx_t const *cec, call_env_parser_t const *rule)
 {
 	rlm_sqlippool_t const	*inst = talloc_get_type_abort_const(cec->mi->data, rlm_sqlippool_t);
 	module_instance_t const	*sql_inst;
@@ -707,6 +769,16 @@ static int sqlippool_call_env_parse(TALLOC_CTX *ctx, void *out, tmpl_rules_t con
 	our_rules.escape.uctx.func.uctx = sql;
 	our_rules.escape.box_escape.safe_for = (fr_value_box_safe_for_t)sql->driver;
 	our_rules.literals_safe_for = (fr_value_box_safe_for_t)sql->driver;
+
+	/*
+	 *	The values in a prepared query are sent as they are, and not
+	 *	cast or escaped.  That's only true for the queries which this
+	 *	module expands, the others are strings by the time we see them.
+	 */
+	if (sql->config.prepared && call_env_parse_only(rule->flags)) {
+		our_rules.cast = FR_TYPE_NULL;
+		our_rules.escape = (tmpl_escape_t) {};
+	}
 
 	if (tmpl_afrom_substr(ctx, &parsed_tmpl,
 			      &FR_SBUFF_IN(cf_pair_value(to_parse), talloc_strlen(cf_pair_value(to_parse))),
@@ -760,10 +832,10 @@ static const call_env_method_t sqlippool_alloc_method_env = {
 static const call_env_method_t sqlippool_update_method_env = {
 	FR_CALL_ENV_METHOD_OUT(ippool_common_call_env_t),
 	.env = (call_env_parser_t[]) {
-		{ FR_CALL_ENV_OFFSET("update_free", FR_TYPE_STRING, CALL_ENV_FLAG_CONCAT | CALL_ENV_FLAG_NULLABLE,
-				     ippool_common_call_env_t, free), QUERY_ESCAPE },
-		{ FR_CALL_ENV_OFFSET("update_update", FR_TYPE_STRING, CALL_ENV_FLAG_REQUIRED | CALL_ENV_FLAG_CONCAT | CALL_ENV_FLAG_NULLABLE,
-				     ippool_common_call_env_t, update), QUERY_ESCAPE },
+		{ FR_CALL_ENV_PARSE_ONLY_OFFSET("update_free", FR_TYPE_STRING, CALL_ENV_FLAG_PARSE_ONLY,
+						ippool_common_call_env_t, free), QUERY_ESCAPE },
+		{ FR_CALL_ENV_PARSE_ONLY_OFFSET("update_update", FR_TYPE_STRING, CALL_ENV_FLAG_PARSE_ONLY | CALL_ENV_FLAG_REQUIRED,
+						ippool_common_call_env_t, update), QUERY_ESCAPE },
 		CALL_ENV_TERMINATOR
 	}
 };
@@ -771,8 +843,8 @@ static const call_env_method_t sqlippool_update_method_env = {
 static const call_env_method_t sqlippool_release_method_env = {
 	FR_CALL_ENV_METHOD_OUT(ippool_common_call_env_t),
 	.env = (call_env_parser_t[]) {
-		{ FR_CALL_ENV_OFFSET("release_clear", FR_TYPE_STRING, CALL_ENV_FLAG_REQUIRED | CALL_ENV_FLAG_CONCAT | CALL_ENV_FLAG_NULLABLE,
-				     ippool_common_call_env_t, update), QUERY_ESCAPE },
+		{ FR_CALL_ENV_PARSE_ONLY_OFFSET("release_clear", FR_TYPE_STRING, CALL_ENV_FLAG_PARSE_ONLY | CALL_ENV_FLAG_REQUIRED,
+						ippool_common_call_env_t, update), QUERY_ESCAPE },
 		CALL_ENV_TERMINATOR
 	}
 };
@@ -780,8 +852,8 @@ static const call_env_method_t sqlippool_release_method_env = {
 static const call_env_method_t sqlippool_bulk_release_method_env = {
 	FR_CALL_ENV_METHOD_OUT(ippool_common_call_env_t),
 	.env = (call_env_parser_t[]) {
-		{ FR_CALL_ENV_OFFSET("bulk_release_clear", FR_TYPE_STRING, CALL_ENV_FLAG_CONCAT | CALL_ENV_FLAG_NULLABLE,
-				     ippool_common_call_env_t, update), QUERY_ESCAPE },
+		{ FR_CALL_ENV_PARSE_ONLY_OFFSET("bulk_release_clear", FR_TYPE_STRING, CALL_ENV_FLAG_PARSE_ONLY,
+						ippool_common_call_env_t, update), QUERY_ESCAPE },
 		CALL_ENV_TERMINATOR
 	}
 };
@@ -789,8 +861,8 @@ static const call_env_method_t sqlippool_bulk_release_method_env = {
 static const call_env_method_t sqlippool_mark_method_env = {
 	FR_CALL_ENV_METHOD_OUT(ippool_common_call_env_t),
 	.env = (call_env_parser_t[]) {
-		{ FR_CALL_ENV_OFFSET("mark_clear", FR_TYPE_STRING, CALL_ENV_FLAG_CONCAT | CALL_ENV_FLAG_NULLABLE,
-				     ippool_common_call_env_t, update), QUERY_ESCAPE },
+		{ FR_CALL_ENV_PARSE_ONLY_OFFSET("mark_clear", FR_TYPE_STRING, CALL_ENV_FLAG_PARSE_ONLY,
+						ippool_common_call_env_t, update), QUERY_ESCAPE },
 		CALL_ENV_TERMINATOR
 	}
 };
