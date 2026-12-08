@@ -982,18 +982,211 @@ unlang_action_t sql_get_map_list(unlang_result_t *p_result, request_t *request, 
 						map_ctx->query_ctx);
 }
 
-/*
- *	Log the query to a file.
+/** Write a parameter of a prepared query as an SQL string literal
+ *
+ * A value with a backslash or a control character in it is written as an E'' string, which
+ * means the same thing whatever "standard_conforming_strings" is set to, and keeps the query
+ * on one line.
  */
-void rlm_sql_query_log(rlm_sql_t const *inst, char const *filename, char const *query)
+static void sql_query_log_param(fr_sbuff_t *out, char const *param)
+{
+	char const	*q;
+	bool		estring = false;
+
+	for (q = param; *q; q++) {
+		if ((*q == '\\') || ((uint8_t) *q < 0x20) || (*q == 0x7f)) {
+			estring = true;
+			break;
+		}
+	}
+
+	if (estring) (void) fr_sbuff_in_char(out, 'E');
+	(void) fr_sbuff_in_char(out, '\'');
+	for (q = param; *q; q++) {
+		switch (*q) {
+		case '\'':
+			(void) fr_sbuff_in_strcpy(out, "''");
+			break;
+
+		case '\\':
+			(void) fr_sbuff_in_strcpy(out, "\\\\");
+			break;
+
+		case '\n':
+			(void) fr_sbuff_in_strcpy(out, "\\n");
+			break;
+
+		case '\r':
+			(void) fr_sbuff_in_strcpy(out, "\\r");
+			break;
+
+		case '\t':
+			(void) fr_sbuff_in_strcpy(out, "\\t");
+			break;
+
+		default:
+			if (((uint8_t) *q < 0x20) || (*q == 0x7f)) {
+				(void) fr_sbuff_in_sprintf(out, "\\x%02x", (uint8_t) *q);
+				break;
+			}
+			(void) fr_sbuff_in_char(out, *q);
+			break;
+		}
+	}
+	(void) fr_sbuff_in_char(out, '\'');
+}
+
+/** Put the parameters of a prepared query back into its text
+ *
+ * The statement which is sent to the database has $1..$n where the values go.  That's no use
+ * in a log which is read to see what was done, or replayed into a database.  This produces a
+ * query which does the same thing as the prepared one, with each placeholder replaced by its
+ * value as a string literal.
+ *
+ * Placeholders are only looked for where #sql_query_prepare writes them, i.e. not in string
+ * literals, quoted identifiers, dollar quoted strings or comments.
+ *
+ * @param[in] ctx	to allocate the query in.
+ * @param[in] query	statement with placeholders.
+ * @param[in] params	talloc array of the parameters.
+ * @return the query, with values in it.
+ */
+static char *sql_query_log_expand(TALLOC_CTX *ctx, char const *query, char const **params)
+{
+	fr_sbuff_t			sbuff;
+	fr_sbuff_uctx_talloc_t		tctx;
+	size_t				num = talloc_array_length(params);
+	char const			*q = query, *end = query + strlen(query);
+	sql_lex_state_t			state = SQL_LEX_NORMAL;
+	bool				estring = false;
+	char const			*tag = NULL;
+	size_t				tag_len = 0;
+	int				depth = 0;
+
+	MEM(fr_sbuff_init_talloc(ctx, &sbuff, &tctx, (end - query) + 64, SIZE_MAX));
+
+	while (q < end) {
+		switch (state) {
+		case SQL_LEX_NORMAL:
+			if (*q == '"') {
+				state = SQL_LEX_IDENT;
+				break;
+			}
+
+			if (*q == '\'') {
+				estring = (q > query) && ((q[-1] == 'e') || (q[-1] == 'E')) &&
+					  (((q - query) == 1) || !sql_ident_char(q[-2]));
+				state = SQL_LEX_STRING;
+				break;
+			}
+
+			if ((*q == '-') && (q[1] == '-')) {
+				state = SQL_LEX_COMMENT_LINE;
+				break;
+			}
+
+			if ((*q == '/') && (q[1] == '*')) {
+				(void) fr_sbuff_in_char(&sbuff, *q++);
+				depth = 1;
+				state = SQL_LEX_COMMENT_BLOCK;
+				break;
+			}
+
+			if ((*q != '$') || ((q > query) && sql_ident_char(q[-1]))) break;
+
+			if (isdigit((uint8_t) q[1])) {
+				char		*r;
+				unsigned long	n = strtoul(q + 1, &r, 10);
+
+				if ((n >= 1) && (n <= num)) {
+					sql_query_log_param(&sbuff, params[n - 1]);
+					q = r;
+					continue;
+				}
+			} else {
+				char const *r = q + 1;
+
+				while (isalnum((uint8_t) *r) || (*r == '_')) r++;
+				if (*r == '$') {
+					tag = q;
+					tag_len = (r - q) + 1;
+					(void) fr_sbuff_in_bstrncpy(&sbuff, q, tag_len);
+					q += tag_len;
+					state = SQL_LEX_DOLLAR;
+					continue;
+				}
+			}
+			break;
+
+		case SQL_LEX_STRING:
+			if (estring && (*q == '\\') && q[1]) {
+				(void) fr_sbuff_in_char(&sbuff, *q++);
+				break;
+			}
+			if (*q != '\'') break;
+			if (q[1] == '\'') {
+				(void) fr_sbuff_in_char(&sbuff, *q++);
+				break;
+			}
+			state = SQL_LEX_NORMAL;
+			break;
+
+		case SQL_LEX_IDENT:
+			if (*q == '"') state = SQL_LEX_NORMAL;
+			break;
+
+		case SQL_LEX_DOLLAR:
+			if ((*q == '$') && ((size_t) (end - q) >= tag_len) && (memcmp(q, tag, tag_len) == 0)) {
+				(void) fr_sbuff_in_bstrncpy(&sbuff, q, tag_len);
+				q += tag_len;
+				state = SQL_LEX_NORMAL;
+				continue;
+			}
+			break;
+
+		case SQL_LEX_COMMENT_LINE:
+			if (*q == '\n') state = SQL_LEX_NORMAL;
+			break;
+
+		case SQL_LEX_COMMENT_BLOCK:
+			if ((*q == '/') && (q[1] == '*')) {
+				(void) fr_sbuff_in_char(&sbuff, *q++);
+				depth++;
+			} else if ((*q == '*') && (q[1] == '/')) {
+				(void) fr_sbuff_in_char(&sbuff, *q++);
+				if (--depth == 0) state = SQL_LEX_NORMAL;
+			}
+			break;
+		}
+
+		(void) fr_sbuff_in_char(&sbuff, *q++);
+	}
+
+	return fr_sbuff_start(&sbuff);
+}
+
+/** Log a query to a file
+ *
+ * @param[in] inst	of rlm_sql.
+ * @param[in] filename	to write the query to.
+ * @param[in] query	which is being run.
+ * @param[in] params	of the query if it is a prepared query, otherwise NULL.  They are
+ *			written into the query in place of their placeholders, so that the
+ *			log has the values in it whether or not queries are prepared.
+ */
+void rlm_sql_query_log(rlm_sql_t const *inst, char const *filename, char const *query, char const **params)
 {
 	int fd;
 	size_t len;
+	char *expanded = NULL;
 	bool failed = false;	/* Write the log message outside of the critical region */
+
+	if (params) query = expanded = sql_query_log_expand(NULL, query, params);
 
 	fd = exfile_open(inst->ef, filename, 0640, 0, NULL);
 	if (fd < 0) {
 		ERROR("Couldn't open logfile '%s': %s", filename, fr_syserror(errno));
+		talloc_free(expanded);
 
 		return;
 	}
@@ -1004,4 +1197,5 @@ void rlm_sql_query_log(rlm_sql_t const *inst, char const *filename, char const *
 	if (failed) ERROR("Failed writing to logfile '%s': %s", filename, fr_syserror(errno));
 
 	exfile_close(inst->ef, fd);
+	talloc_free(expanded);
 }

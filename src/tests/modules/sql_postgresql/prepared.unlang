@@ -8,6 +8,9 @@
 #
 #  Clear out old data
 #
+if (%file.exists("$ENV{MODULE_TEST_DIR}/prepared.log")) {
+	%file.rm("$ENV{MODULE_TEST_DIR}/prepared.log")
+}
 %sql("${delete_from_radcheck} 'user''prepared'")
 %sql("${delete_from_radreply} 'user''prepared'")
 
@@ -106,6 +109,15 @@ if (%sql("SELECT value FROM radreply WHERE username = 'user''prepared' AND attri
 }
 
 #
+#  The log has the query which was run, with the values in it.
+#
+if (%file.tail("$ENV{MODULE_TEST_DIR}/prepared.log") != "INSERT INTO radreply (username, attribute, op, value) VALUES ('user''prepared', 'Session-Timeout', ':=', '17');") {
+	test_fail
+}
+
+%file.rm("$ENV{MODULE_TEST_DIR}/prepared.log")
+
+#
 #  Now the first query does update a row.
 #
 NAS-Port := 18
@@ -122,6 +134,8 @@ if (control.Query-Number != 1) {
 if (%sql("SELECT value FROM radreply WHERE username = 'user''prepared' AND attribute = 'Session-Timeout'") != "18") {
 	test_fail
 }
+
+%file.rm("$ENV{MODULE_TEST_DIR}/prepared.log")
 
 #
 #  Queries passed to the expansions are prepared too.  The value

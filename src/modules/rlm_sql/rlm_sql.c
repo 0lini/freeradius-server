@@ -618,7 +618,7 @@ static xlat_action_t sql_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out,
 	if (!arg) return XLAT_ACTION_FAIL;
 
 	if (call_env->filename.type == FR_TYPE_STRING && call_env->filename.vb_length > 0) {
-		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue);
+		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue, params);
 	}
 
 	p = arg->vb_strvalue;
@@ -685,7 +685,7 @@ static xlat_action_t sql_fetch_xlat(UNUSED TALLOC_CTX *ctx, UNUSED fr_dcursor_t 
 	if (!arg) return XLAT_ACTION_FAIL;
 
 	if (call_env->filename.type == FR_TYPE_STRING && call_env->filename.vb_length > 0) {
-		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue);
+		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue, params);
 	}
 
 	MEM(query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
@@ -724,7 +724,7 @@ static xlat_action_t sql_modify_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out, xlat_ct
 	if (!arg) return XLAT_ACTION_FAIL;
 
 	if (call_env->filename.type == FR_TYPE_STRING && call_env->filename.vb_length > 0) {
-		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue);
+		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue, params);
 	}
 
 	MEM(query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
@@ -1964,7 +1964,8 @@ static unlang_action_t mod_sql_redundant_resume(unlang_result_t *p_result, modul
 	if (!redundant_ctx->query_vb) RETURN_UNLANG_FAIL;
 
 	if ((call_env->filename.type == FR_TYPE_STRING) && (call_env->filename.vb_length > 0)) {
-		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, redundant_ctx->query_vb->vb_strvalue);
+		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, redundant_ctx->query_vb->vb_strvalue,
+				  redundant_ctx->params);
 	}
 
 	MEM(redundant_ctx->query_ctx = fr_sql_query_alloc(redundant_ctx, inst, request, redundant_ctx->trunk,

@@ -252,8 +252,11 @@ sql {
 	#    which was used longest ago is deallocated to make room.
 	#  * The `begin` and `commit` queries of `sqlippool` are prepared as
 	#    they are after expansion, so should not contain expansions.
-	#  * Queries written to `logfile` contain the placeholders (`$1`,
-	#    `$2`, ...) and not the values.
+	#  * Queries written to `logfile` have the values written back into
+	#    them as string literals, so the log can be read and replayed.  A
+	#    logged query does the same thing as the one which was run, but is
+	#    not the text which was sent to the database, e.g. a number is
+	#    logged as `CAST('123' AS BIGINT)`.
 	#  * Connection poolers which share a database session between
 	#    clients need to support prepared statements.
 	#
