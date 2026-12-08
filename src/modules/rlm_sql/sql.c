@@ -209,6 +209,589 @@ fr_sql_query_t *fr_sql_query_alloc(TALLOC_CTX *ctx, rlm_sql_t const *inst, reque
 	return query_ctx;
 }
 
+/** A run of boxes from an expanded query
+ *
+ * Either SQL text which came from the configuration, or data which will be sent to the
+ * database as a parameter.
+ */
+typedef struct {
+	char			*str;		//!< Contents of the boxes.
+	size_t			len;		//!< Length of str.
+	bool			param;		//!< This is data, and not SQL text.
+	char const		*cast;		//!< SQL type of a parameter which came from a single number.
+} sql_query_seg_t;
+
+typedef struct {
+	sql_query_seg_t		*seg;		//!< Text and parameters, in the order they appear in the query.
+	size_t			num;		//!< Number of segments.
+	size_t			text_len;	//!< Total length of all of the SQL text.
+	size_t			params;		//!< Number of parameters.
+} sql_query_segs_t;
+
+/** Where we are in the SQL text of a query
+ */
+typedef enum {
+	SQL_LEX_NORMAL = 0,			//!< Not in any of the below.
+	SQL_LEX_STRING,				//!< In a 'string literal' which contains parameters.
+	SQL_LEX_IDENT,				//!< In a "quoted identifier".
+	SQL_LEX_DOLLAR,				//!< In a $$dollar quoted$$ or $tag$dollar quoted$tag$ string.
+	SQL_LEX_COMMENT_LINE,			//!< In a -- comment.
+	SQL_LEX_COMMENT_BLOCK			//!< In a C style comment.
+} sql_lex_state_t;
+
+/** The most parameters a prepared query can have
+ *
+ * This is the limit of the PostgreSQL protocol, which is the only user of $n placeholders so far.
+ */
+#define SQL_QUERY_PARAMS_MAX	65535
+
+/** The most text a parameter adds to a query: (' || CAST($65535 AS TEXT) || E')
+ */
+#define SQL_QUERY_PARAM_LEN	48
+
+static inline bool sql_ident_char(char c)
+{
+	return isalnum((uint8_t) c) || (c == '_') || (c == '$') || ((uint8_t) c >= 0x80);
+}
+
+/** Split the boxes produced by expanding a query into SQL text and parameters
+ *
+ * Strings which are safe for the driver are SQL text.  That is the literal text of the query in the
+ * configuration, and the output of functions such as %sql.safe() and %sql.escape().  Everything
+ * else is data.  Adjacent boxes of the same kind are merged, just as they would be if the query
+ * were concatenated.
+ *
+ * Numbers are always data, even though they need no escaping, as otherwise every timestamp or
+ * counter would produce a different statement.
+ */
+static int sql_query_segments(TALLOC_CTX *ctx, sql_query_segs_t *segs, rlm_sql_t const *inst,
+			      fr_value_box_list_t *list)
+{
+	fr_value_box_list_foreach(list, vb) {
+		char const	*str;
+		char const	*cast = NULL;
+		char		*buff;
+		size_t		len;
+		bool		param;
+		sql_query_seg_t	*seg;
+
+		switch (vb->type) {
+		case FR_TYPE_NULL:
+			continue;
+
+		case FR_TYPE_GROUP:
+			if (sql_query_segments(ctx, segs, inst, &vb->vb_group) < 0) return -1;
+			continue;
+
+		case FR_TYPE_STRING:
+			str = vb->vb_strvalue;
+			len = vb->vb_length;
+			break;
+
+		/*
+		 *	The same as the cast to a string which happens when a
+		 *	query is concatenated.
+		 */
+		case FR_TYPE_OCTETS:
+			str = (char const *) vb->vb_octets;
+			len = vb->vb_length;
+			break;
+
+		default:
+			/*
+			 *	Use the name of an enum, and not ::name
+			 */
+			if (vb->enumv && vb->enumv->flags.has_value) {
+				str = fr_dict_enum_name_by_value(vb->enumv, vb);
+				if (str) {
+					len = strlen(str);
+					break;
+				}
+			}
+
+			if (fr_value_box_aprint(ctx, &buff, vb, NULL) < 0) return -1;
+			str = buff;
+			len = talloc_strlen(buff);
+
+			/*
+			 *	A number which isn't in quotes is a numeric literal,
+			 *	so its placeholder is given the type that the literal
+			 *	would have had.  Without one, the database can't work
+			 *	out what "$1 - $2" means.
+			 */
+			switch (vb->type) {
+			case FR_TYPE_UINT8:
+			case FR_TYPE_UINT16:
+			case FR_TYPE_UINT32:
+			case FR_TYPE_INT8:
+			case FR_TYPE_INT16:
+			case FR_TYPE_INT32:
+			case FR_TYPE_INT64:
+				cast = "BIGINT";
+				break;
+
+			case FR_TYPE_UINT64:
+			case FR_TYPE_SIZE:
+				cast = "NUMERIC";
+				break;
+
+			case FR_TYPE_FLOAT32:
+			case FR_TYPE_FLOAT64:
+				cast = "DOUBLE PRECISION";
+				break;
+
+			default:
+				break;
+			}
+			break;
+		}
+
+		if (len == 0) continue;
+
+		/*
+		 *	Neither the query nor its parameters are sent with a
+		 *	length, so this would truncate them.
+		 */
+		if (memchr(str, '\0', len)) {
+			fr_strerror_const("Query contains a NUL byte");
+			return -1;
+		}
+
+		param = !((vb->type == FR_TYPE_STRING) && fr_value_box_is_safe_for(vb, inst->driver));
+
+		if (segs->num && (segs->seg[segs->num - 1].param == param)) {
+			seg = &segs->seg[segs->num - 1];
+			MEM(seg->str = talloc_bstr_append(ctx, seg->str, str, len));
+			seg->len += len;
+			seg->cast = NULL;
+
+		} else {
+			MEM(segs->seg = talloc_realloc(ctx, segs->seg, sql_query_seg_t, segs->num + 1));
+			seg = &segs->seg[segs->num++];
+			*seg = (sql_query_seg_t) {
+				.len = len,
+				.param = param,
+				.cast = cast
+			};
+			MEM(seg->str = talloc_bstrndup(ctx, str, len));
+
+			if (param && (++segs->params > SQL_QUERY_PARAMS_MAX)) {
+				fr_strerror_printf("Query has more than %d parameters", SQL_QUERY_PARAMS_MAX);
+				return -1;
+			}
+		}
+
+		if (!param) segs->text_len += len;
+	}
+
+	return 0;
+}
+
+/** Turn the expansion of a query from the module configuration into the query to run
+ *
+ * For most instances the expansion has already been escaped and concatenated, and is the query.
+ *
+ * For an instance which uses prepared queries, the expansion is the list of boxes which the
+ * query expanded to.  The SQL text in that list becomes a statement, with a numbered placeholder
+ * ($1, $2, ...) wherever the list holds data, and the data becomes the parameters which are sent
+ * alongside the statement.  The statement only depends on the configuration and not on the request,
+ * so the driver can prepare it once for each connection.  The data is never parsed as SQL, so it
+ * does not need escaping.
+ *
+ * Queries are written with quotes around expansions, i.e. "... WHERE username = '%{User-Name}'"
+ * A placeholder inside of quotes is just text, so the quoting is rewritten:
+ *
+ @verbatim
+   username = '%{User-Name}'               username = $1
+   nasid = '%{NAS-Identifier}:%{NAS-Port}' nasid = ('' || CAST($1 AS TEXT) || ':' || CAST($2 AS TEXT) || '')
+   acctsessiontime = %{Acct-Session-Time}  acctsessiontime = CAST($1 AS BIGINT)
+ @endverbatim
+ *
+ * This understands string literals, E'' strings, dollar quoted strings, quoted identifiers and
+ * comments.  An expansion can only be a parameter in the first two.
+ *
+ * @param[in] ctx	to allocate the query in.
+ * @param[out] params	the parameters of the query.  NULL if the query does not have any, in which
+ *			case it is a plain text query.  Parented by the query.
+ * @param[in] inst	of rlm_sql.
+ * @param[in] request	Current request.
+ * @param[in] list	the query expanded to.  Consumed when a prepared query is produced.
+ * @return
+ *	- The query to run.
+ *	- NULL if the expansion was empty, or could not be turned into a prepared query.
+ */
+fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql_t const *inst,
+				  request_t *request, fr_value_box_list_t *list)
+{
+	TALLOC_CTX		*pool;
+	sql_query_segs_t	segs = {};
+	sql_lex_state_t		state = SQL_LEX_NORMAL;
+	fr_value_box_t		*query = NULL;
+	char const		**our_params = NULL;
+	char			*buff, *p;
+	size_t			i;
+	unsigned int		n = 0;			/* Number of the last parameter */
+	size_t			skip = 0;		/* Text at the start of the next segment to ignore */
+	bool			placed = false;		/* The placeholder for the next parameter has been written */
+	bool			estring = false;	/* String literal uses backslash escapes */
+	char const		*tag = NULL;		/* Delimiter of the current dollar quoted string */
+	size_t			tag_len = 0;
+
+	*params = NULL;
+
+	if (!inst->config.prepared) return fr_value_box_list_pop_head(list);
+
+	if (fr_value_box_list_empty(list)) return NULL;
+
+	pool = talloc_new(NULL);
+	if (sql_query_segments(pool, &segs, inst, list) < 0) {
+	error:
+		RPEDEBUG("Failed creating prepared query");
+		talloc_free(pool);
+		fr_value_box_list_talloc_free(list);
+		return NULL;
+	}
+
+	/*
+	 *	i.e. %sql(%{control.Query}).  There would be nothing to prepare.
+	 */
+	if (segs.params && !segs.text_len) {
+		fr_strerror_printf("The whole query is an expansion, and cannot be passed as a parameter.  "
+				   "If it is SQL text use %%%s.safe(...)", inst->name);
+		goto error;
+	}
+
+	MEM(p = buff = talloc_array(pool, char, segs.text_len + (segs.params * SQL_QUERY_PARAM_LEN) + 1));
+	if (segs.params) MEM(our_params = talloc_array(pool, char const *, segs.params));
+
+	for (i = 0; i < segs.num; i++) {
+		sql_query_seg_t	*seg = &segs.seg[i];
+		sql_query_seg_t	*next = (i + 1) < segs.num ? &segs.seg[i + 1] : NULL;
+		char const	*q, *end;
+
+		if (seg->param) {
+			our_params[n++] = talloc_steal(our_params, seg->str);
+
+			if (placed) {
+				placed = false;
+				continue;
+			}
+
+			switch (state) {
+			case SQL_LEX_NORMAL:
+				/*
+				 *	i.e. radacct_%{...}, which would be a part of an
+				 *	identifier, and that can't be a parameter.
+				 */
+				if (((p > buff) && sql_ident_char(p[-1])) || (next && sql_ident_char(next->str[0]))) {
+					fr_strerror_printf("Expansion %u is part of a word, and cannot be passed as "
+							   "a parameter.  If it is SQL text use %%%s.safe(...)",
+							   n, inst->name);
+					goto error;
+				}
+				if (seg->cast) {
+					p += snprintf(p, SQL_QUERY_PARAM_LEN, "CAST($%u AS %s)", n, seg->cast);
+				} else {
+					p += snprintf(p, SQL_QUERY_PARAM_LEN, "$%u", n);
+				}
+				break;
+
+			case SQL_LEX_STRING:
+				p += snprintf(p, SQL_QUERY_PARAM_LEN, "' || CAST($%u AS TEXT) || %s'",
+					      n, estring ? "E" : "");
+				break;
+
+			default:
+				fr_strerror_printf("Expansion %u is in a quoted identifier, dollar quoted string or "
+						   "comment, and cannot be passed as a parameter.  "
+						   "If it is SQL text use %%%s.safe(...)", n, inst->name);
+				goto error;
+			}
+			continue;
+		}
+
+		q = seg->str + skip;
+		end = seg->str + seg->len;
+		skip = 0;
+
+		while (q < end) {
+			switch (state) {
+			case SQL_LEX_NORMAL:
+			{
+				char const	*r;
+				char		*word = p;
+				size_t		prefix = 0;
+				bool		closed = false;
+
+				if (*q == '"') {
+					state = SQL_LEX_IDENT;
+					break;
+				}
+
+				if ((*q == '-') && ((q + 1) < end) && (q[1] == '-')) {
+					*p++ = *q++;
+					state = SQL_LEX_COMMENT_LINE;
+					break;
+				}
+
+				if ((*q == '/') && ((q + 1) < end) && (q[1] == '*')) {
+					*p++ = *q++;
+					state = SQL_LEX_COMMENT_BLOCK;
+					break;
+				}
+
+				/*
+				 *	$$ or $tag$ starts a string which ends at the next
+				 *	$$ or $tag$.  $1 is not a tag, and neither is the
+				 *	end of a word.
+				 */
+				if ((*q == '$') && ((p == buff) || !sql_ident_char(p[-1]))) {
+					r = q + 1;
+					if ((r < end) && !isdigit((uint8_t) *r)) {
+						while ((r < end) && (isalnum((uint8_t) *r) || (*r == '_'))) r++;
+						if ((r < end) && (*r == '$')) {
+							tag = q;
+							tag_len = (r - q) + 1;
+							memcpy(p, q, tag_len);
+							p += tag_len;
+							q += tag_len;
+							state = SQL_LEX_DOLLAR;
+							continue;
+						}
+					}
+				}
+
+				if (*q != '\'') break;
+
+				/*
+				 *	Start of a string literal.  Does it have a prefix,
+				 *	i.e. E'', N'', B'', X'' or U&''?  A longer word is
+				 *	a keyword with no space after it.
+				 */
+				estring = false;
+				while ((word > buff) && sql_ident_char(word[-1])) word--;
+				if ((p - word) == 1) {
+					switch (*word) {
+					case 'e':
+					case 'E':
+						estring = true;
+						FALL_THROUGH;
+
+					case 'b':
+					case 'B':
+					case 'n':
+					case 'N':
+					case 'x':
+					case 'X':
+						prefix = 1;
+						break;
+
+					default:
+						break;
+					}
+				} else if ((word == p) && ((p - buff) >= 2) && (p[-1] == '&') &&
+					   ((p[-2] == 'u') || (p[-2] == 'U')) &&
+					   (((p - buff) == 2) || !sql_ident_char(p[-3]))) {
+					prefix = 2;
+				}
+
+				/*
+				 *	Parameters are always in their own segment, so a
+				 *	literal which ends in this one doesn't have any.
+				 */
+				for (r = q + 1; r < end; r++) {
+					if (estring && (*r == '\\')) {
+						r++;
+						continue;
+					}
+					if (*r != '\'') continue;
+					if (((r + 1) < end) && (r[1] == '\'')) {
+						r++;
+						continue;
+					}
+					closed = true;
+					break;
+				}
+				if (closed || !next) {
+					if (!closed) r = end - 1;
+					memcpy(p, q, (r - q) + 1);
+					p += (r - q) + 1;
+					q = r + 1;
+					continue;
+				}
+
+				/*
+				 *	'%{...}' with nothing else in the quotes, the quotes
+				 *	are replaced by the placeholder.
+				 */
+				if (((q + 1) == end) && (word == p) && !prefix && ((i + 2) < segs.num)) {
+					sql_query_seg_t *after = &segs.seg[i + 2];
+
+					if ((after->str[0] == '\'') &&
+					    ((after->len == 1) ||
+					     ((after->str[1] != '\'') && !sql_ident_char(after->str[1])))) {
+						p += snprintf(p, SQL_QUERY_PARAM_LEN, "$%u", n + 1);
+						placed = true;
+						skip = 1;
+						goto next;
+					}
+				}
+
+				/*
+				 *	Anything else is turned into a concatenation.  That
+				 *	needs to be in brackets so that an operator which
+				 *	follows the literal applies to all of it, i.e. '...'::inet
+				 */
+				memmove(p - prefix + 1, p - prefix, prefix);
+				p[-((ssize_t) prefix)] = '(';
+				p++;
+				state = SQL_LEX_STRING;
+			}
+				break;
+
+			case SQL_LEX_STRING:
+				if (estring && (*q == '\\') && ((q + 1) < end)) {
+					*p++ = *q++;
+					break;
+				}
+				if (*q != '\'') break;
+				if (((q + 1) < end) && (q[1] == '\'')) {
+					*p++ = *q++;
+					break;
+				}
+				*p++ = *q++;
+				*p++ = ')';
+				state = SQL_LEX_NORMAL;
+				continue;
+
+			case SQL_LEX_IDENT:
+				if (*q == '"') state = SQL_LEX_NORMAL;
+				break;
+
+			case SQL_LEX_DOLLAR:
+				if ((*q == '$') && ((size_t) (end - q) >= tag_len) && (memcmp(q, tag, tag_len) == 0)) {
+					memcpy(p, q, tag_len);
+					p += tag_len;
+					q += tag_len;
+					state = SQL_LEX_NORMAL;
+					continue;
+				}
+				break;
+
+			case SQL_LEX_COMMENT_LINE:
+				if (*q == '\n') state = SQL_LEX_NORMAL;
+				break;
+
+			case SQL_LEX_COMMENT_BLOCK:
+				if ((*q == '*') && ((q + 1) < end) && (q[1] == '/')) {
+					*p++ = *q++;
+					state = SQL_LEX_NORMAL;
+				}
+				break;
+			}
+
+			*p++ = *q++;
+		}
+	next:
+		continue;
+	}
+
+	MEM(query = fr_value_box_alloc_null(ctx));
+	if (fr_value_box_bstrndup(query, query, NULL, buff, p - buff, false) < 0) {
+		TALLOC_FREE(query);
+		goto error;
+	}
+	fr_value_box_mark_safe_for(query, inst->driver);
+
+	if (our_params) *params = talloc_steal(query, our_params);
+
+	talloc_free(pool);
+	fr_value_box_list_talloc_free(list);
+
+	return query;
+}
+
+/** Push a query from the module configuration onto the stack for expansion
+ *
+ * Normally the query is expanded to a string, with the values which are expanded into it
+ * being escaped along the way.
+ *
+ * If the instance uses prepared queries, then the values aren't escaped, and need to be
+ * kept apart from the text of the query, so that #sql_query_expanded can tell which is which.
+ * That means expanding the xlat inside of the tmpl, which leaves us with the list of boxes
+ * the tmpl would have escaped and concatenated.
+ *
+ * @param[in] ctx	to allocate boxes in.
+ * @param[out] p_result	Whether the query was expanded, to be passed to #sql_query_expanded.
+ * @param[out] out	Where to write the expansion.
+ * @param[in] request	Current request.
+ * @param[in] inst	Module instance.
+ * @param[in] vpt	The query.
+ * @return
+ *	- 0 on success.
+ *	- -1 on failure.
+ */
+int sql_query_push(TALLOC_CTX *ctx, unlang_result_t *p_result, fr_value_box_list_t *out,
+		   request_t *request, rlm_sql_t const *inst, tmpl_t const *vpt)
+{
+	if (inst->config.prepared && tmpl_is_xlat(vpt)) {
+		*p_result = UNLANG_RESULT_RCODE(RLM_MODULE_FAIL);
+		return unlang_xlat_push(ctx, p_result, out, request, tmpl_xlat(vpt), UNLANG_SUB_FRAME);
+	}
+
+	*p_result = UNLANG_RESULT_RCODE(RLM_MODULE_OK);
+	return unlang_tmpl_push(ctx, NULL, out, request, vpt, NULL, UNLANG_SUB_FRAME);
+}
+
+/** Get the query to run from an expansion pushed by #sql_query_push
+ *
+ * @param[in] ctx	to allocate the query in.
+ * @param[out] params	Parameters for the query, if it is a prepared query.
+ * @param[in] inst	Module instance.
+ * @param[in] request	Current request.
+ * @param[in] result	of the expansion.
+ * @param[in] list	the query was expanded to.
+ * @return
+ *	- The query to run.
+ *	- NULL if there was no expansion, or it failed.
+ */
+fr_value_box_t *sql_query_expanded(TALLOC_CTX *ctx, char const ***params, rlm_sql_t const *inst, request_t *request,
+				   unlang_result_t const *result, fr_value_box_list_t *list)
+{
+	/*
+	 *	An xlat which fails can leave the start of the query in the list.
+	 */
+	if (result->rcode != RLM_MODULE_OK) {
+		fr_value_box_list_talloc_free(list);
+		*params = NULL;
+		return NULL;
+	}
+
+	return sql_query_prepare(ctx, params, inst, request, list);
+}
+
+/** Change the rules used to parse a query, if the query will be run as a prepared query
+ *
+ * The values in a prepared query are sent as they are.  If the expansions in the query
+ * were cast or escaped when they are expanded, then they would be marked as safe and
+ * treated as text of the query.
+ *
+ * This only applies to queries which the module expands itself with #sql_query_push.
+ * A query which is expanded for the module is a string by the time the module sees it,
+ * so the values in it still need to be escaped.
+ *
+ * @param[in,out] rules	which will be used to parse the query.
+ * @param[in] inst	Module instance.
+ * @param[in] rule	call_env rule for the query.
+ */
+void sql_query_rules_prepared(tmpl_rules_t *rules, rlm_sql_t const *inst, call_env_parser_t const *rule)
+{
+	if (!inst->config.prepared || !call_env_parse_only(rule->flags)) return;
+
+	rules->cast = FR_TYPE_NULL;
+	rules->escape = (tmpl_escape_t) {};
+}
+
 /** Yield processing after submitting a trunk request.
  */
 static unlang_action_t sql_trunk_query_start(UNUSED unlang_result_t *p_result,
@@ -380,6 +963,7 @@ unlang_action_t sql_get_map_list(unlang_result_t *p_result, request_t *request, 
 
 	MEM(map_ctx->query_ctx = fr_sql_query_alloc(map_ctx->ctx, inst, request, trunk,
 						    map_ctx->query, SQL_QUERY_SELECT));
+	map_ctx->query_ctx->params = map_ctx->params;
 
 	if (unlang_function_push_with_result(p_result,
 					     request,

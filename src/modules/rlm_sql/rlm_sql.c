@@ -65,6 +65,7 @@ static const conf_parser_t module_config[] = {
 	{ FR_CONF_OFFSET("read_profiles", rlm_sql_config_t, read_profiles), .dflt = "yes" },
 	{ FR_CONF_OFFSET("open_query", rlm_sql_config_t, connect_query) },
 	{ FR_CONF_OFFSET("query_number_attribute", rlm_sql_config_t, query_number_attribute) },
+	{ FR_CONF_OFFSET("prepared_queries", rlm_sql_config_t, prepared), .dflt = "no" },
 
 	{ FR_CONF_OFFSET("safe_characters", rlm_sql_config_t, allowed_chars), .dflt = "@abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_: /" },
 
@@ -172,6 +173,7 @@ typedef enum : uint8_t {
 typedef struct {
 	rlm_sql_t const		*inst;		//!< Module instance.
 	fr_value_box_t		*query;		//!< Query string used for evaluating group membership.
+	char const		**params;	//!< Parameters if query is a prepared query.
 	fr_sql_query_t		*query_ctx;	//!< Query context.
 	rlm_sql_grouplist_t	*groups;	//!< List of groups retrieved.
 	int			num_groups;	//!< How many groups have been retrieved.
@@ -189,6 +191,7 @@ typedef struct {
 	map_list_t		reply_tmp;	//!< List to store reply items before processing.
 	sql_autz_status_t	status;		//!< Current status of the authorization.
 	fr_value_box_list_t	query;		//!< Where expanded query tmpls will be written.
+	unlang_result_t		query_result;	//!< Whether the query tmpl was expanded.
 	bool			user_found;	//!< Has the user been found anywhere?
 	rlm_sql_grouplist_t	*group;		//!< Current group being processed.
 	fr_pair_t		*sql_group;	//!< Pair to update with group being processed.
@@ -232,7 +235,9 @@ typedef struct {
 	sql_redundant_call_env_t	*call_env;	//!< Call environment data.
 	size_t				query_no;	//!< Current query number.
 	fr_value_box_list_t		query;		//!< Where expanded query tmpl will be written.
+	unlang_result_t			query_result;	//!< Whether the query tmpl was expanded.
 	fr_value_box_t			*query_vb;	//!< Current query string.
+	char const			**params;	//!< Parameters if the current query is a prepared query.
 	fr_sql_query_t			*query_ctx;	//!< Query context for current query.
 } sql_redundant_ctx_t;
 
@@ -453,6 +458,37 @@ static xlat_action_t sql_escape_xlat(UNUSED TALLOC_CTX *ctx, fr_dcursor_t *out, 
 	return XLAT_ACTION_DONE;
 }
 
+/** Get the query to run from the argument of one of the query xlats
+ *
+ * Normally the argument has been escaped and concatenated, and is the query.
+ *
+ * If the instance uses prepared queries, the argument is passed to us as it was expanded,
+ * and is turned into a statement and its parameters.
+ *
+ * @param[out] params	Parameters for the query, if it is a prepared query.
+ * @param[in] inst	Module instance.
+ * @param[in] request	Current request.
+ * @param[in] in	Arguments of the xlat.
+ * @return
+ *	- The query to run.
+ *	- NULL on error.
+ */
+static fr_value_box_t *sql_xlat_query(char const ***params, rlm_sql_t const *inst, request_t *request,
+				      fr_value_box_list_t *in)
+{
+	fr_value_box_t *query;
+
+	if (!inst->config.prepared) {
+		*params = NULL;
+		return fr_value_box_list_head(in);
+	}
+
+	query = sql_query_prepare(unlang_interpret_frame_talloc_ctx(request), params, inst, request, in);
+	if (!query) REDEBUG("No query to run");
+
+	return query;
+}
+
 static xlat_action_t sql_xlat_query_resume(TALLOC_CTX *ctx, fr_dcursor_t *out, xlat_ctx_t const *xctx,
 					   request_t *request, UNUSED fr_value_box_list_t *in)
 {
@@ -568,9 +604,13 @@ static xlat_action_t sql_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out,
 	rlm_sql_t const		*inst = talloc_get_type_abort(xctx->mctx->mi->data, rlm_sql_t);
 	rlm_sql_thread_t	*thread = talloc_get_type_abort(xctx->mctx->thread, rlm_sql_thread_t);
 	char const		*p;
-	fr_value_box_t		*arg = fr_value_box_list_head(in);
+	char const		**params;
+	fr_value_box_t		*arg;
 	fr_sql_query_t		*query_ctx = NULL;
 	unlang_action_t		query_ret = UNLANG_ACTION_CALCULATE_RESULT;
+
+	arg = sql_xlat_query(&params, inst, request, in);
+	if (!arg) return XLAT_ACTION_FAIL;
 
 	if (call_env->filename.type == FR_TYPE_STRING && call_env->filename.vb_length > 0) {
 		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue);
@@ -592,6 +632,7 @@ static xlat_action_t sql_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out,
 	    (strncasecmp(p, "delete", 6) == 0)) {
 		MEM(query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
 						   thread->trunk, arg, SQL_QUERY_OTHER));
+		query_ctx->params = params;
 
 		unlang_xlat_yield(request, sql_xlat_query_resume, NULL, FR_SIGNAL_NONE, query_ctx);
 
@@ -604,6 +645,7 @@ static xlat_action_t sql_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out,
 
 	MEM(query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
 					   thread->trunk, arg, SQL_QUERY_SELECT));
+	query_ctx->params = params;
 
 	unlang_xlat_yield(request, sql_xlat_select_resume, NULL, FR_SIGNAL_NONE, query_ctx);
 
@@ -630,8 +672,12 @@ static xlat_action_t sql_fetch_xlat(UNUSED TALLOC_CTX *ctx, UNUSED fr_dcursor_t 
 	sql_xlat_call_env_t	*call_env = talloc_get_type_abort(xctx->env_data, sql_xlat_call_env_t);
 	rlm_sql_t const		*inst = talloc_get_type_abort(xctx->mctx->mi->data, rlm_sql_t);
 	rlm_sql_thread_t	*thread = talloc_get_type_abort(xctx->mctx->thread, rlm_sql_thread_t);
-	fr_value_box_t		*arg = fr_value_box_list_head(in);
+	char const		**params;
+	fr_value_box_t		*arg;
 	fr_sql_query_t		*query_ctx = NULL;
+
+	arg = sql_xlat_query(&params, inst, request, in);
+	if (!arg) return XLAT_ACTION_FAIL;
 
 	if (call_env->filename.type == FR_TYPE_STRING && call_env->filename.vb_length > 0) {
 		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue);
@@ -639,6 +685,7 @@ static xlat_action_t sql_fetch_xlat(UNUSED TALLOC_CTX *ctx, UNUSED fr_dcursor_t 
 
 	MEM(query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
 					   thread->trunk, arg, SQL_QUERY_SELECT));
+	query_ctx->params = params;
 
 	unlang_xlat_yield(request, sql_xlat_select_resume, NULL, FR_SIGNAL_NONE, query_ctx);
 	if (unlang_function_push_with_result(/* discard, sql_xlat_select_resume just uses query_ctx->rcode */NULL,
@@ -664,8 +711,12 @@ static xlat_action_t sql_modify_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out, xlat_ct
 	sql_xlat_call_env_t	*call_env = talloc_get_type_abort(xctx->env_data, sql_xlat_call_env_t);
 	rlm_sql_t const		*inst = talloc_get_type_abort(xctx->mctx->mi->data, rlm_sql_t);
 	rlm_sql_thread_t	*thread = talloc_get_type_abort(xctx->mctx->thread, rlm_sql_thread_t);
-	fr_value_box_t		*arg = fr_value_box_list_head(in);
+	char const		**params;
+	fr_value_box_t		*arg;
 	fr_sql_query_t		*query_ctx = NULL;
+
+	arg = sql_xlat_query(&params, inst, request, in);
+	if (!arg) return XLAT_ACTION_FAIL;
 
 	if (call_env->filename.type == FR_TYPE_STRING && call_env->filename.vb_length > 0) {
 		rlm_sql_query_log(inst, call_env->filename.vb_strvalue, arg->vb_strvalue);
@@ -673,6 +724,7 @@ static xlat_action_t sql_modify_xlat(TALLOC_CTX *ctx, fr_dcursor_t *out, xlat_ct
 
 	MEM(query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
 					   thread->trunk, arg, SQL_QUERY_OTHER));
+	query_ctx->params = params;
 
 	unlang_xlat_yield(request, sql_xlat_query_resume, NULL, FR_SIGNAL_NONE, query_ctx);
 	/* Write out the result directly to this frame's rcode */
@@ -894,12 +946,23 @@ static unlang_action_t mod_map_proc(unlang_result_t *p_result, map_ctx_t const *
 	fr_sql_query_t		*query_ctx = NULL;
 	fr_value_box_t		*vb = NULL;
 	rlm_sql_escape_uctx_t	*escape_uctx = NULL;
+	char const		**params = NULL;
 
 	fr_assert(inst->driver->sql_fields);		/* Should have been caught during validation... */
 
 	if (!query_head) {
 		REDEBUG("Query cannot be (null)");
 		RETURN_UNLANG_FAIL;
+	}
+
+	/*
+	 *	The values in the query become parameters, instead of
+	 *	being escaped.
+	 */
+	if (inst->config.prepared) {
+		query_head = sql_query_prepare(unlang_interpret_frame_talloc_ctx(request), &params, inst, request, query);
+		if (!query_head) RETURN_UNLANG_FAIL;
+		goto submit;
 	}
 
 	while ((vb = fr_value_box_list_next(query, vb))) {
@@ -916,8 +979,10 @@ static unlang_action_t mod_map_proc(unlang_result_t *p_result, map_ctx_t const *
 		RETURN_UNLANG_FAIL;
 	}
 
+submit:
 	query_ctx = fr_sql_query_alloc(unlang_interpret_frame_talloc_ctx(request), inst, request,
 				       thread->trunk, query_head, SQL_QUERY_SELECT);
+	query_ctx->params = params;
 
 	if (unlang_map_yield(request, mod_map_resume, NULL, FR_SIGNAL_NONE, query_ctx) != UNLANG_ACTION_YIELD) RETURN_UNLANG_FAIL;
 	return unlang_function_push_with_result(/* discard, mod_map_resume just uses query_ctx->rcode */ NULL,
@@ -1110,6 +1175,7 @@ static unlang_action_t sql_get_grouplist(unlang_result_t *p_result, sql_group_ct
 
 	MEM(group_ctx->query_ctx = fr_sql_query_alloc(group_ctx, inst, request, trunk,
 						      group_ctx->query, SQL_QUERY_SELECT));
+	group_ctx->query_ctx->params = group_ctx->params;
 
 	if (unlang_function_push_with_result(/* sql_get_grouplist_resume translates the query_ctx->rocde into a module rcode */p_result,
 					     request,
@@ -1129,6 +1195,7 @@ static unlang_action_t sql_get_grouplist(unlang_result_t *p_result, sql_group_ct
 
 typedef struct {
 	fr_value_box_list_t	query;
+	unlang_result_t		query_result;
 	sql_group_ctx_t		*group_ctx;
 } sql_group_xlat_ctx_t;
 
@@ -1173,8 +1240,9 @@ static xlat_action_t sql_group_xlat_resume(UNUSED TALLOC_CTX *ctx, UNUSED fr_dcu
 	rlm_sql_t const		*inst = talloc_get_type_abort(xctx->mctx->mi->data, rlm_sql_t);
 	rlm_sql_thread_t	*thread = talloc_get_type_abort(xctx->mctx->thread, rlm_sql_thread_t);
 	fr_value_box_t		*query;
+	char const		**params;
 
-	query = fr_value_box_list_head(&xlat_ctx->query);
+	query = sql_query_expanded(xlat_ctx, &params, inst, request, &xlat_ctx->query_result, &xlat_ctx->query);
 	if (!query) return XLAT_ACTION_FAIL;
 
 	MEM(xlat_ctx->group_ctx = talloc(xlat_ctx, sql_group_ctx_t));
@@ -1182,6 +1250,7 @@ static xlat_action_t sql_group_xlat_resume(UNUSED TALLOC_CTX *ctx, UNUSED fr_dcu
 	*xlat_ctx->group_ctx = (sql_group_ctx_t) {
 		.inst = inst,
 		.query = query,
+		.params = params,
 	};
 
 	if (unlang_xlat_yield(request, sql_group_xlat_query_resume, NULL, FR_SIGNAL_NONE, xlat_ctx) != XLAT_ACTION_YIELD) return XLAT_ACTION_FAIL;
@@ -1223,7 +1292,7 @@ static xlat_action_t sql_group_xlat(UNUSED TALLOC_CTX *ctx, UNUSED fr_dcursor_t 
 	fr_value_box_list_init(&xlat_ctx->query);
 
 	if (unlang_xlat_yield(request, sql_group_xlat_resume, NULL, FR_SIGNAL_NONE, xlat_ctx) != XLAT_ACTION_YIELD) return XLAT_ACTION_FAIL;
-	if (unlang_tmpl_push(xlat_ctx, NULL, &xlat_ctx->query, request, call_env->membership_query, NULL, UNLANG_SUB_FRAME) < 0) return XLAT_ACTION_FAIL;
+	if (sql_query_push(xlat_ctx, &xlat_ctx->query_result, &xlat_ctx->query, request, inst, call_env->membership_query) < 0) return XLAT_ACTION_FAIL;
 	return XLAT_ACTION_PUSH_UNLANG;
 }
 
@@ -1310,7 +1379,9 @@ static unlang_action_t CC_HINT(nonnull)  mod_autz_group_resume(unlang_result_t *
 	sql_group_ctx_t		*group_ctx = autz_ctx->group_ctx;
 	fr_sql_map_ctx_t	*map_ctx = autz_ctx->map_ctx;
 	rlm_sql_t const		*inst = autz_ctx->inst;
-	fr_value_box_t		*query = fr_value_box_list_pop_head(&autz_ctx->query);
+	char const		**params;
+	fr_value_box_t		*query = sql_query_expanded(autz_ctx, &params, autz_ctx->inst, request,
+							    &autz_ctx->query_result, &autz_ctx->query);
 	sql_fall_through_t	do_fall_through = FALL_THROUGH_DEFAULT;
 	fr_pair_t		*vp;
 
@@ -1330,6 +1401,7 @@ static unlang_action_t CC_HINT(nonnull)  mod_autz_group_resume(unlang_result_t *
 		*autz_ctx->group_ctx = (sql_group_ctx_t) {
 			.inst = inst,
 			.query = query,
+			.params = params,
 		};
 
 		if (sql_get_grouplist(p_result, autz_ctx->group_ctx, autz_ctx->trunk, request) == UNLANG_ACTION_PUSHED_CHILD) {
@@ -1375,8 +1447,8 @@ static unlang_action_t CC_HINT(nonnull)  mod_autz_group_resume(unlang_result_t *
 
 		if (call_env->group_check_query) {
 			if (unlang_module_yield(request, mod_autz_group_resume, NULL, FR_SIGNAL_NONE, mctx->rctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
-			if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request,
-					     call_env->group_check_query, NULL, UNLANG_SUB_FRAME) < 0) RETURN_UNLANG_FAIL;
+			if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request,
+					   inst, call_env->group_check_query) < 0) RETURN_UNLANG_FAIL;
 			return UNLANG_ACTION_PUSHED_CHILD;
 		}
 
@@ -1393,6 +1465,7 @@ static unlang_action_t CC_HINT(nonnull)  mod_autz_group_resume(unlang_result_t *
 			.out = &autz_ctx->check_tmp,
 			.list = request_attr_request,
 			.query = query,
+			.params = params,
 		};
 
 		if (unlang_module_yield(request, mod_autz_group_resume, NULL, FR_SIGNAL_NONE, mctx->rctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
@@ -1430,8 +1503,8 @@ static unlang_action_t CC_HINT(nonnull)  mod_autz_group_resume(unlang_result_t *
 		if (call_env->group_reply_query) {
 		group_reply_push:
 			if (unlang_module_yield(request, mod_autz_group_resume, NULL, FR_SIGNAL_NONE, mctx->rctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
-			if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request,
-					     call_env->group_reply_query, NULL, UNLANG_SUB_FRAME) < 0) RETURN_UNLANG_FAIL;
+			if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request,
+					   inst, call_env->group_reply_query) < 0) RETURN_UNLANG_FAIL;
 			autz_ctx->status = autz_ctx->status & SQL_AUTZ_STAGE_GROUP ? SQL_AUTZ_GROUP_REPLY : SQL_AUTZ_PROFILE_REPLY;
 			return UNLANG_ACTION_PUSHED_CHILD;
 		}
@@ -1449,6 +1522,7 @@ static unlang_action_t CC_HINT(nonnull)  mod_autz_group_resume(unlang_result_t *
 			.out = &autz_ctx->reply_tmp,
 			.list = request_attr_reply,
 			.query = query,
+			.params = params,
 			.expand_rhs = true,
 		};
 
@@ -1541,7 +1615,9 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize_resume(unlang_result_t *p_
 	sql_autz_ctx_t		*autz_ctx = talloc_get_type_abort(mctx->rctx, sql_autz_ctx_t);
 	sql_autz_call_env_t	*call_env = autz_ctx->call_env;
 	rlm_sql_t const		*inst = autz_ctx->inst;
-	fr_value_box_t		*query = fr_value_box_list_pop_head(&autz_ctx->query);
+	char const		**params;
+	fr_value_box_t		*query = sql_query_expanded(autz_ctx, &params, autz_ctx->inst, request,
+							    &autz_ctx->query_result, &autz_ctx->query);
 	sql_fall_through_t	do_fall_through = FALL_THROUGH_DEFAULT;
 	fr_sql_map_ctx_t	*map_ctx = autz_ctx->map_ctx;
 
@@ -1565,6 +1641,7 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize_resume(unlang_result_t *p_
 			.out = &autz_ctx->check_tmp,
 			.list = request_attr_request,
 			.query = query,
+			.params = params,
 		};
 
 		if (unlang_module_yield(request, mod_authorize_resume, NULL, FR_SIGNAL_NONE, autz_ctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
@@ -1595,7 +1672,7 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize_resume(unlang_result_t *p_
 		if (!call_env->reply_query) goto skip_reply;
 
 		if (unlang_module_yield(request, mod_authorize_resume, NULL, FR_SIGNAL_NONE, autz_ctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
-		if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request, call_env->reply_query, NULL, UNLANG_SUB_FRAME) < 0) RETURN_UNLANG_FAIL;
+		if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request, inst, call_env->reply_query) < 0) RETURN_UNLANG_FAIL;
 		autz_ctx->status = SQL_AUTZ_REPLY;
 		return UNLANG_ACTION_PUSHED_CHILD;
 
@@ -1607,6 +1684,7 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize_resume(unlang_result_t *p_
 			.out = &autz_ctx->reply_tmp,
 			.list = request_attr_reply,
 			.query = query,
+			.params = params,
 			.expand_rhs = true,
 		};
 
@@ -1658,8 +1736,8 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize_resume(unlang_result_t *p_
 			}
 
 			if (unlang_module_yield(request, mod_autz_group_resume, NULL, FR_SIGNAL_NONE, autz_ctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
-			if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request,
-					     call_env->membership_query, NULL, UNLANG_SUB_FRAME) < 0) RETURN_UNLANG_FAIL;
+			if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request,
+					   inst, call_env->membership_query) < 0) RETURN_UNLANG_FAIL;
 			autz_ctx->status = SQL_AUTZ_GROUP_MEMB;
 			return UNLANG_ACTION_PUSHED_CHILD;
 		}
@@ -1741,13 +1819,13 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize(unlang_result_t *p_result,
 	 *	Query the check table to find any conditions associated with this user/realm/whatever...
 	 */
 	if (call_env->check_query) {
-		if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request, call_env->check_query, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+		if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request, inst, call_env->check_query) < 0) goto error;
 		autz_ctx->status = SQL_AUTZ_CHECK;
 		return UNLANG_ACTION_PUSHED_CHILD;
 	}
 
 	if (call_env->reply_query) {
-		if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request, call_env->reply_query, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+		if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request, inst, call_env->reply_query) < 0) goto error;
 		autz_ctx->status = SQL_AUTZ_REPLY;
 		return UNLANG_ACTION_PUSHED_CHILD;
 	}
@@ -1755,7 +1833,7 @@ static unlang_action_t CC_HINT(nonnull) mod_authorize(unlang_result_t *p_result,
 	/*
 	 *	Neither check nor reply queries were set, so we must be doing group stuff
 	 */
-	if (unlang_tmpl_push(autz_ctx, NULL, &autz_ctx->query, request, call_env->membership_query, NULL, UNLANG_SUB_FRAME) < 0) goto error;
+	if (sql_query_push(autz_ctx, &autz_ctx->query_result, &autz_ctx->query, request, inst, call_env->membership_query) < 0) goto error;
 	autz_ctx->status = SQL_AUTZ_GROUP_MEMB;
 	return UNLANG_ACTION_PUSHED_CHILD;
 }
@@ -1854,7 +1932,8 @@ next:
 	redundant_ctx->query_no++;
 	if (redundant_ctx->query_no >= talloc_array_length(call_env->query)) RETURN_UNLANG_NOOP;
 	if (unlang_module_yield(request, mod_sql_redundant_resume, NULL, FR_SIGNAL_NONE, redundant_ctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
-	if (unlang_tmpl_push(redundant_ctx, NULL, &redundant_ctx->query, request, call_env->query[redundant_ctx->query_no], NULL, UNLANG_SUB_FRAME) < 0) RETURN_UNLANG_FAIL;
+	if (sql_query_push(redundant_ctx, &redundant_ctx->query_result, &redundant_ctx->query, request, inst,
+			   call_env->query[redundant_ctx->query_no]) < 0) RETURN_UNLANG_FAIL;
 
 	RDEBUG2("Trying next query...");
 
@@ -1875,7 +1954,8 @@ static unlang_action_t mod_sql_redundant_resume(unlang_result_t *p_result, modul
 	sql_redundant_call_env_t	*call_env = redundant_ctx->call_env;
 	rlm_sql_t const			*inst = redundant_ctx->inst;
 
-	redundant_ctx->query_vb = fr_value_box_list_pop_head(&redundant_ctx->query);
+	redundant_ctx->query_vb = sql_query_expanded(redundant_ctx, &redundant_ctx->params, inst, request,
+						     &redundant_ctx->query_result, &redundant_ctx->query);
 	if (!redundant_ctx->query_vb) RETURN_UNLANG_FAIL;
 
 	if ((call_env->filename.type == FR_TYPE_STRING) && (call_env->filename.vb_length > 0)) {
@@ -1884,6 +1964,7 @@ static unlang_action_t mod_sql_redundant_resume(unlang_result_t *p_result, modul
 
 	MEM(redundant_ctx->query_ctx = fr_sql_query_alloc(redundant_ctx, inst, request, redundant_ctx->trunk,
 							  redundant_ctx->query_vb, SQL_QUERY_OTHER));
+	redundant_ctx->query_ctx->params = redundant_ctx->params;
 
 	unlang_module_yield(request, mod_sql_redundant_query_resume, NULL, FR_SIGNAL_NONE, redundant_ctx);
 	return unlang_function_push_with_result(/* discard, mod_sql_redundant_query_resume uses query_ctx->rcode*/ NULL,
@@ -1929,8 +2010,11 @@ static unlang_action_t CC_HINT(nonnull) mod_sql_redundant(unlang_result_t *p_res
 
 	fr_value_box_list_init(&redundant_ctx->query);
 
-	return unlang_module_yield_to_tmpl(request, &redundant_ctx->query, request, *call_env->query,
-					   NULL, mod_sql_redundant_resume, NULL, FR_SIGNAL_NONE, redundant_ctx);
+	if (unlang_module_yield(request, mod_sql_redundant_resume, NULL, FR_SIGNAL_NONE, redundant_ctx) == UNLANG_ACTION_FAIL) RETURN_UNLANG_FAIL;
+	if (sql_query_push(redundant_ctx, &redundant_ctx->query_result, &redundant_ctx->query, request, inst,
+			   *call_env->query) < 0) RETURN_UNLANG_FAIL;
+
+	return UNLANG_ACTION_PUSHED_CHILD;
 }
 
 static int logfile_call_env_parse(TALLOC_CTX *ctx, call_env_parsed_head_t *out, tmpl_rules_t const *t_rules,
@@ -2070,6 +2154,11 @@ static int query_call_env_parse(TALLOC_CTX *ctx, call_env_parsed_head_t *out, tm
 	};
 	our_rules.literals_safe_for = our_rules.escape.box_escape.safe_for;
 
+	/*
+	 *	These queries are always expanded by the module.
+	 */
+	sql_query_rules_prepared(&our_rules, inst, &(call_env_parser_t){ .flags = CALL_ENV_FLAG_PARSE_ONLY });
+
 	while ((to_parse = cf_pair_find_next(subcs, to_parse, "query"))) {
 		MEM(parsed_env = call_env_parsed_add(ctx, out,
 						     &(call_env_parser_t){
@@ -2168,6 +2257,16 @@ static int mod_instantiate(module_inst_ctx_t const *mctx)
 	inst->select		= rlm_sql_trunk_query;
 	inst->fetch_row		= rlm_sql_fetch_row;
 	inst->query_alloc	= fr_sql_query_alloc;
+	inst->query_push	= sql_query_push;
+	inst->query_expanded	= sql_query_expanded;
+
+	/*
+	 *	Prepared queries need the driver to send the parameters separately.
+	 */
+	if (inst->config.prepared && !(inst->driver->flags & RLM_SQL_PREPARED_QUERIES)) {
+		cf_log_err(conf, "The %s driver does not support \"prepared_queries\"", inst->driver_submodule->name);
+		return -1;
+	}
 
 	/*
 	 *	Either use the module specific escape function
@@ -2345,6 +2444,18 @@ static int mod_bootstrap(module_inst_ctx_t const *mctx)
 		.safe_for = SQL_SAFE_FOR,
 		.uctx = uctx
 	};
+
+	/*
+	 *	For prepared queries the argument is left as it was expanded,
+	 *	so that the functions can tell the text of the query, which
+	 *	is safe, from the values which were expanded into it.
+	 */
+	if (inst->config.prepared) {
+		sql_xlat_arg[0].concat = false;
+		sql_xlat_arg[0].func = NULL;
+		sql_xlat_arg[0].uctx = NULL;
+		sql_xlat_arg[0].will_escape = true;
+	}
 	sql_xlat_arg[1] = (xlat_arg_parser_t)XLAT_ARG_PARSER_TERMINATOR;
 
 	xlat_func_args_set(xlat, sql_xlat_arg);
@@ -2429,7 +2540,7 @@ static int mod_thread_detach(module_thread_inst_ctx_t const *mctx)
  * Needed as the escape function needs to reference the correct SQL driver
  */
 static int sql_call_env_parse(TALLOC_CTX *ctx, void *out, tmpl_rules_t const *t_rules, CONF_ITEM *ci,
-			      call_env_ctx_t const *cec, UNUSED call_env_parser_t const *rule)
+			      call_env_ctx_t const *cec, call_env_parser_t const *rule)
 {
 	rlm_sql_t const		*inst = talloc_get_type_abort_const(cec->mi->data, rlm_sql_t);
 	tmpl_t			*parsed_tmpl;
@@ -2447,6 +2558,8 @@ static int sql_call_env_parse(TALLOC_CTX *ctx, void *out, tmpl_rules_t const *t_
 	};
 	our_rules.escape.uctx.func.uctx = inst;
 	our_rules.literals_safe_for = SQL_SAFE_FOR;
+
+	sql_query_rules_prepared(&our_rules, inst, rule);
 
 	if (tmpl_afrom_substr(ctx, &parsed_tmpl,
 			      &FR_SBUFF_IN(cf_pair_value(to_parse), talloc_strlen(cf_pair_value(to_parse))),

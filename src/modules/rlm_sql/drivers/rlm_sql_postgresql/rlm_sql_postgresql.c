@@ -66,6 +66,24 @@ typedef struct {
 	fr_trie_t	*states;		//!< sql state trie.
 } rlm_sql_postgresql_t;
 
+/** The most statements which will be prepared on one connection
+ *
+ * A statement is the text of a query from the configuration, so there are normally only a
+ * few of them.  If a query has data expanded into its text, i.e. with %sql.safe(...), then
+ * each value is a different statement.  The limit stops those filling the memory of the
+ * database server.  Past it, queries are still sent with parameters, but are not prepared.
+ */
+#define SQL_POSTGRES_STMT_MAX	256
+
+/** A statement which has been prepared on a connection
+ *
+ */
+typedef struct {
+	fr_rb_node_t	node;			//!< Entry in the tree of statements for the connection.
+	char const	*query;			//!< Text of the statement, which is what identifies it.
+	char		name[16];		//!< Name of the statement on the database server.
+} rlm_sql_postgres_stmt_t;
+
 typedef struct {
 	PGconn		*db;
 	PGresult	*result;
@@ -76,6 +94,15 @@ typedef struct {
 	connection_t	*conn;			//!< Generic connection structure for this connection.
 	int		fd;			//!< fd for this connection's I/O events.
 	fr_sql_query_t	*query_ctx;		//!< Current query running on this connection.
+
+	fr_rb_tree_t	*stmts;			//!< Statements prepared on this connection.  Prepared
+						///< statements belong to a session, so each connection
+						///< has its own.
+	uint32_t	stmt_id;		//!< Used to name the statements.
+	rlm_sql_postgres_stmt_t	*preparing;	//!< Statement the server is preparing, before it is
+						///< used to run the current query.
+	bool		reprepared;		//!< The statement for the current query was prepared
+						///< again, after the server rejected the cached one.
 } rlm_sql_postgres_conn_t;
 
 static conf_parser_t driver_config[] = {
@@ -307,6 +334,13 @@ static void _sql_connect_query_run(connection_t *conn, UNUSED connection_state_t
 	if (rcode != RLM_SQL_OK) goto fail;
 }
 
+static int8_t sql_stmt_cmp(void const *one, void const *two)
+{
+	rlm_sql_postgres_stmt_t const *a = one, *b = two;
+
+	return CMP(strcmp(a->query, b->query), 0);
+}
+
 CC_NO_UBSAN(function) /* UBSAN: false positive - public vs private connection_t trips --fsanitize=function*/
 static connection_state_t _sql_connection_init(void **h, connection_t *conn, void *uctx)
 {
@@ -318,6 +352,7 @@ static connection_state_t _sql_connection_init(void **h, connection_t *conn, voi
 	MEM(c = talloc_zero(conn, rlm_sql_postgres_conn_t));
 	c->conn = conn;
 	c->fd = -1;
+	MEM(c->stmts = fr_rb_inline_talloc_alloc(c, rlm_sql_postgres_stmt_t, node, sql_stmt_cmp, NULL));
 
 	DEBUG2("Starting connection to PostgreSQL server using parameters: %s", inst->db_string);
 
@@ -395,6 +430,71 @@ SQL_TRUNK_CONNECTION_ALLOC
 
 TRUNK_NOTIFY_FUNC(sql_trunk_connection_notify, rlm_sql_postgres_conn_t)
 
+/** Ask the server to prepare the statement for a query
+ *
+ * The statement isn't added to the connection's tree until the server says it was prepared.
+ *
+ * @return the result of PQsendPrepare, 0 on error.
+ */
+static int sql_stmt_prepare(rlm_sql_postgres_conn_t *c, fr_sql_query_t *query_ctx)
+{
+	rlm_sql_postgres_stmt_t	*stmt;
+
+	MEM(stmt = talloc_zero(c, rlm_sql_postgres_stmt_t));
+	MEM(stmt->query = talloc_bstrndup(stmt, query_ctx->query->vb_strvalue, query_ctx->query->vb_length));
+	snprintf(stmt->name, sizeof(stmt->name), "fr_%u", c->stmt_id++);
+
+	/*
+	 *	We don't say what the types of the parameters are, the server
+	 *	works them out from how they are used in the statement.
+	 */
+	if (!PQsendPrepare(c->db, stmt->name, stmt->query, talloc_array_length(query_ctx->params), NULL)) {
+		talloc_free(stmt);
+		return 0;
+	}
+	c->preparing = stmt;
+
+	return 1;
+}
+
+/** Run a query which has parameters
+ *
+ * The first time a statement is seen on a connection, the server is asked to prepare it and the
+ * query is run when it has.  After that the statement is run by name, so the server neither parses
+ * nor (once it has settled on a generic plan) plans it again.
+ *
+ * The parameters are all sent as text.
+ *
+ * @return the result of the PQsend* function, 0 on error.
+ */
+static int sql_prepared_query_send(rlm_sql_postgres_conn_t *c, fr_sql_query_t *query_ctx)
+{
+	request_t		*request = query_ctx->request;
+	rlm_sql_postgres_stmt_t	*stmt = NULL;
+	int			num = talloc_array_length(query_ctx->params);
+
+	TALLOC_FREE(c->preparing);
+	c->reprepared = false;
+
+	if (ROPTIONAL_ENABLED(RDEBUG_ENABLED2, DEBUG_ENABLED2)) {
+		int i;
+
+		ROPTIONAL(RDEBUG2, DEBUG2, "Executing prepared query: %pV", query_ctx->query);
+		for (i = 0; i < num; i++) ROPTIONAL(RDEBUG2, DEBUG2, "  $%d = '%pV'", i + 1,
+						    fr_box_strvalue_buffer(query_ctx->params[i]));
+	}
+
+	(void) fr_rb_find((void **)&stmt, c->stmts, &(rlm_sql_postgres_stmt_t){ .query = query_ctx->query->vb_strvalue });
+	if (stmt) return PQsendQueryPrepared(c->db, stmt->name, num, query_ctx->params, NULL, NULL, 0);
+
+	if (fr_rb_num_elements(c->stmts) >= SQL_POSTGRES_STMT_MAX) {
+		return PQsendQueryParams(c->db, query_ctx->query->vb_strvalue, num, NULL,
+					 query_ctx->params, NULL, NULL, 0);
+	}
+
+	return sql_stmt_prepare(c, query_ctx);
+}
+
 CC_NO_UBSAN(function) /* UBSAN: false positive - public vs private connection_t trips --fsanitize=function*/
 static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t *tconn,
 				  connection_t *conn, UNUSED void *uctx)
@@ -413,8 +513,12 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 
 	switch (query_ctx->status) {
 	case SQL_QUERY_PREPARED:
-		ROPTIONAL(RDEBUG2, DEBUG2, "Executing query: %pV", query_ctx->query);
-		err = PQsendQuery(sql_conn->db, query_ctx->query->vb_strvalue);
+		if (query_ctx->params) {
+			err = sql_prepared_query_send(sql_conn, query_ctx);
+		} else {
+			ROPTIONAL(RDEBUG2, DEBUG2, "Executing query: %pV", query_ctx->query);
+			err = PQsendQuery(sql_conn->db, query_ctx->query->vb_strvalue);
+		}
 		query_ctx->tconn = tconn;
 		if (!err) {
 			ROPTIONAL(RERROR, ERROR, "Failed to send query: %s", PQerrorMessage(sql_conn->db));
@@ -471,12 +575,88 @@ static void sql_trunk_request_demux(UNUSED fr_event_list_t *el, UNUSED trunk_con
 		 *  regardless! Pick your poison...
 		 */
 		if (!sql_conn->result) {
+			TALLOC_FREE(sql_conn->preparing);
 			ROPTIONAL(RERROR, ERROR, "Failed getting query result: %s", PQerrorMessage(sql_conn->db));
 			query_ctx->rcode = RLM_SQL_RECONNECT;
 			break;
 		}
 
 		status = PQresultStatus(sql_conn->result);
+
+		/*
+		 *  This is the result of preparing the statement for the query,
+		 *  and not of the query.  If that worked, we can now run the query.
+		 */
+		if (sql_conn->preparing) {
+			rlm_sql_postgres_stmt_t	*stmt = sql_conn->preparing;
+
+			sql_conn->preparing = NULL;
+
+			if (status != PGRES_COMMAND_OK) {
+				talloc_free(stmt);
+				ROPTIONAL(RERROR, ERROR, "Failed preparing query");
+				query_ctx->rcode = sql_classify_error(inst, status, sql_conn->result);
+				if (query_ctx->rcode == RLM_SQL_OK) query_ctx->rcode = RLM_SQL_ERROR;
+				break;
+			}
+
+			PQclear(sql_conn->result);
+			sql_conn->result = NULL;
+
+			if (fr_rb_insert(sql_conn->stmts, stmt) != 0) {
+				talloc_free(stmt);
+				query_ctx->rcode = RLM_SQL_ERROR;
+				break;
+			}
+
+			ROPTIONAL(RDEBUG3, DEBUG3, "Prepared query as %s", stmt->name);
+
+			if (!PQsendQueryPrepared(sql_conn->db, stmt->name, talloc_array_length(query_ctx->params),
+						 query_ctx->params, NULL, NULL, 0)) {
+				ROPTIONAL(RERROR, ERROR, "Failed to send query: %s", PQerrorMessage(sql_conn->db));
+				query_ctx->rcode = RLM_SQL_ERROR;
+				break;
+			}
+
+			query_ctx->status = SQL_QUERY_SUBMITTED;
+			return;
+		}
+
+		/*
+		 *  The server can lose a statement we prepared (i.e. DISCARD ALL, or a
+		 *  connection pooler gave us another session), or refuse to run it because
+		 *  a table it uses was altered.  Forget the statement, and prepare it
+		 *  again, once.
+		 */
+		if (query_ctx->params && (status == PGRES_FATAL_ERROR) && !sql_conn->reprepared) {
+			char const		*sqlstate = PQresultErrorField(sql_conn->result, PG_DIAG_SQLSTATE);
+			rlm_sql_postgres_stmt_t	*stmt = NULL;
+
+			if (sqlstate && ((strcmp(sqlstate, "26000") == 0) || (strcmp(sqlstate, "0A000") == 0))) {
+				(void) fr_rb_find((void **)&stmt, sql_conn->stmts,
+						  &(rlm_sql_postgres_stmt_t){ .query = query_ctx->query->vb_strvalue });
+			}
+			if (stmt) {
+				ROPTIONAL(RDEBUG2, DEBUG2, "Server rejected prepared query %s, preparing it again",
+					  stmt->name);
+				fr_rb_remove_by_inline_node(sql_conn->stmts, &stmt->node);
+				talloc_free(stmt);
+
+				PQclear(sql_conn->result);
+				sql_conn->result = NULL;
+
+				sql_conn->reprepared = true;
+				if (!sql_stmt_prepare(sql_conn, query_ctx)) {
+					ROPTIONAL(RERROR, ERROR, "Failed to send query: %s",
+						  PQerrorMessage(sql_conn->db));
+					query_ctx->rcode = RLM_SQL_ERROR;
+					break;
+				}
+
+				query_ctx->status = SQL_QUERY_SUBMITTED;
+				return;
+			}
+		}
 		switch (status){
 		/*
 		 *  Successful completion of a command returning no data.
@@ -543,6 +723,11 @@ static void sql_request_cancel(connection_t *conn, void *preq, trunk_cancel_reas
 {
 	fr_sql_query_t		*query_ctx = talloc_get_type_abort(preq, fr_sql_query_t);
 	rlm_sql_postgres_conn_t	*sql_conn = talloc_get_type_abort(conn->h, rlm_sql_postgres_conn_t);
+
+	/*
+	 *	We don't know if the server prepared the statement, so don't use it.
+	 */
+	if (sql_conn->query_ctx == query_ctx) TALLOC_FREE(sql_conn->preparing);
 
 	if (!query_ctx->treq) return;
 	if (reason != TRUNK_CANCEL_REASON_SIGNAL) return;
@@ -895,7 +1080,7 @@ rlm_sql_driver_t rlm_sql_postgresql = {
 		.config				= driver_config,
 		.instantiate			= mod_instantiate
 	},
-	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY,
+	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY | RLM_SQL_PREPARED_QUERIES,
 	.sql_query_resume		= sql_query_resume,
 	.sql_select_query_resume	= sql_query_resume,
 	.sql_fields			= sql_fields,

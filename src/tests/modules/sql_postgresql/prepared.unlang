@@ -1,0 +1,202 @@
+#
+#  Queries from the module configuration, run as prepared queries.
+#
+#  The user name has a quote in it.  It's sent as a parameter, so
+#  nothing has to escape it.
+#
+
+#
+#  Clear out old data
+#
+%sql("${delete_from_radcheck} 'user''prepared'")
+%sql("${delete_from_radreply} 'user''prepared'")
+
+if (%sql("${insert_into_radcheck} ('user''prepared', 'NAS-IP-Address', '==', '1.2.3.4')") != "1") {
+	test_fail
+}
+
+if (%sql("${insert_into_radcheck} ('user''prepared', 'Password.Cleartext', ':=', 'password')") != "1") {
+	test_fail
+}
+
+if (%sql("${insert_into_radreply} ('user''prepared', 'Idle-Timeout', ':=', '3600')") != "1") {
+	test_fail
+}
+
+#
+#  The statements are prepared, and then run.
+#
+sql_prepared
+if !(updated) {
+	test_fail
+}
+
+if (reply.Idle-Timeout != 3600) {
+	test_fail
+}
+
+if (control.Password.Cleartext != "password") {
+	test_fail
+}
+
+#
+#  The statements which were prepared are run again.
+#
+reply -= Idle-Timeout[*]
+control -= Password.Cleartext[*]
+
+sql_prepared
+if !(updated) {
+	test_fail
+}
+
+if (reply.Idle-Timeout != 3600) {
+	test_fail
+}
+
+#
+#  Parameters are data.  If this were pasted into the query it
+#  would match every row in the table.
+#
+reply -= Idle-Timeout[*]
+control -= Password.Cleartext[*]
+User-Name := "nobody' OR '1' = '1"
+
+sql_prepared
+if !(notfound) {
+	test_fail
+}
+
+if (reply.Idle-Timeout) {
+	test_fail
+}
+
+#
+#  The server forgets the statements.  They're prepared again
+#  without the query failing.
+#
+User-Name := "user'prepared"
+
+%sql_prepared("DEALLOCATE ALL")
+
+sql_prepared
+if !(updated) {
+	test_fail
+}
+
+if (reply.Idle-Timeout != 3600) {
+	test_fail
+}
+
+#
+#  A list of queries.  There's no row for the first one to
+#  update, so the second one is run.
+#
+sql_prepared.accounting.start
+if !(ok) {
+	test_fail
+}
+
+if (control.Query-Number != 2) {
+	test_fail
+}
+
+if (%sql("SELECT value FROM radreply WHERE username = 'user''prepared' AND attribute = 'Session-Timeout'") != "17") {
+	test_fail
+}
+
+#
+#  Now the first query does update a row.
+#
+NAS-Port := 18
+
+sql_prepared.accounting.start
+if !(ok) {
+	test_fail
+}
+
+if (control.Query-Number != 1) {
+	test_fail
+}
+
+if (%sql("SELECT value FROM radreply WHERE username = 'user''prepared' AND attribute = 'Session-Timeout'") != "18") {
+	test_fail
+}
+
+#
+#  Queries passed to the expansions are prepared too.  The value
+#  with the quote in it is a parameter, and is not escaped.
+#
+#  A value which was assigned from a string in the configuration
+#  is trusted, exactly as it is when queries are not prepared, so
+#  the name is created from an expansion.
+#
+User-Name := %str.lower("USER'PREPARED")
+
+if (%sql_prepared("SELECT value FROM radcheck WHERE username = '%{User-Name}' AND attribute = 'NAS-IP-Address'") != "1.2.3.4") {
+	test_fail
+}
+
+if (%sql_prepared.fetch("SELECT count(*) FROM radcheck WHERE username = '%{User-Name}' AND id > %{NAS-Port - 17}") != "2") {
+	test_fail
+}
+
+if (%sql_prepared.modify("UPDATE radreply SET value = '%{NAS-Port}' WHERE username = '%{User-Name}' AND attribute = 'Session-Timeout'") != 1) {
+	test_fail
+}
+
+if (%sql_prepared("SELECT count(*) FROM radcheck WHERE username = 'nobody%{User-Name}'") != "0") {
+	test_fail
+}
+
+#
+#  Text in a dollar quoted string is left alone.
+#
+if (%sql_prepared("SELECT $q$it's $1 here$q$ || '%{NAS-Port}'") != 'it\'s $1 here18') {
+	test_fail
+}
+
+#
+#  An expansion is always a value.  It's never the name of a column.
+#
+if (%sql_prepared("SELECT value FROM radcheck WHERE %{User-Name} = 'x'")) {
+	test_fail
+}
+
+#
+#  And "map".
+#
+map sql_prepared "SELECT attribute, value FROM radcheck WHERE username = '%{User-Name}' AND attribute = 'NAS-IP-Address'" {
+	control.Filter-Id := 'attribute'
+	control.NAS-IP-Address := 'value'
+}
+
+if (control.Filter-Id != "NAS-IP-Address") {
+	test_fail
+}
+
+if (control.NAS-IP-Address != 1.2.3.4) {
+	test_fail
+}
+
+control -= Filter-Id[*]
+control -= NAS-IP-Address[*]
+
+#
+#  For the reply.
+#
+NAS-Port := 17
+%sql("UPDATE radreply SET value = '17' WHERE username = 'user''prepared' AND attribute = 'Session-Timeout'")
+reply -= Idle-Timeout[*]
+
+sql_prepared
+if !(updated) {
+	test_fail
+}
+
+if (control.Password.Cleartext == User-Password) {
+	test_pass
+}
+else {
+	test_fail
+}

@@ -208,6 +208,55 @@ sql {
 #	query_timeout = 5
 
 	#
+	#  prepared_queries:: Run queries as prepared queries.
+	#
+	#  Normally each expansion in a query is escaped, and the result is
+	#  sent to the database as text, which the database has to parse and
+	#  plan every time.
+	#
+	#  When this is set to `yes`, the text of the query is sent to the
+	#  database once for each connection, as a prepared statement.  The
+	#  expansions are sent separately as parameters each time the query is
+	#  run.  The database does less work for each query, and as the
+	#  parameters are never parsed as SQL, no value in a packet can change
+	#  the meaning of a query.
+	#
+	#  Queries do not need to be rewritten.  An expansion in quotes, e.g.
+	#  `username = '%{SQL-User-Name}'`, becomes a parameter, as does a
+	#  number which is not in quotes.  There are some restrictions:
+	#
+	#  * It is only supported by the `postgresql` driver.
+	#  * It applies to the queries which are in the module configuration,
+	#    i.e. authorization, group membership, `accounting` and `send`, to
+	#    queries passed to `%sql()`, `%sql.fetch()`, `%sql.modify()` and
+	#    `map sql`, and to the queries of the `sqlcounter` and `sqlippool`
+	#    modules which use this instance.  The `begin` and `commit` queries
+	#    of `sqlippool` are still sent as text.
+	#  * Attributes which were assigned from a fixed string in the
+	#    configuration are trusted and are part of the query text, as they
+	#    are when queries are not prepared.
+	#  * An expansion cannot be a part of the SQL itself, such as a table
+	#    name or a keyword.  To allow that, wrap the expansion in
+	#    `%sql.safe(...)`, making sure that it cannot contain anything
+	#    from a packet.  Each different value is then a different
+	#    statement.
+	#  * An expansion in quotes is given the type the database expects at
+	#    that point in the query.  Where there isn't one, e.g.
+	#    `INTERVAL '%{...}'`, add a cast instead: `'%{...}'::interval`.
+	#  * If an attribute in a query is missing from the request, the
+	#    statement is different from the one when it is present.  Up to 256
+	#    statements are prepared on each connection, after which queries
+	#    are still sent with parameters, but are not prepared.
+	#  * Queries written to `logfile` contain the placeholders (`$1`,
+	#    `$2`, ...) and not the values.
+	#  * Connection poolers which share a database session between
+	#    clients need to support prepared statements.
+	#
+	#  Default is `no`.
+	#
+#	prepared_queries = no
+
+	#
 	#  pool { ... }::
 	#
 	#  The connection pool is a set of per-thread parameters for
