@@ -184,7 +184,36 @@ extern size_t sql_rcode_table_len;
 								//!< resulting from a unique key violation.
 #define RLM_SQL_MULTI_QUERY_CONN	2			//!< Can support multiple queries on a single connection.
 #define RLM_SQL_PREPARED_QUERIES	4			//!< Can run queries which have fr_sql_query_t.params set,
-								//!< as prepared queries with $1..$n placeholders.
+								//!< as prepared queries.  The driver must set
+								//!< rlm_sql_driver_t.dialect.
+
+/** How a driver's database writes the parts of SQL which prepared queries need
+ *
+ * A driver which sets #RLM_SQL_PREPARED_QUERIES has one of these.  It's used to turn a query
+ * from the configuration into a statement with placeholders, and to find the string literals,
+ * identifiers and comments in it, where a placeholder can't go.
+ */
+typedef struct {
+	char		placeholder;			//!< Character which starts a placeholder, i.e. $ or ?
+	bool		numbered;			//!< Placeholders are followed by the number of the
+							///< parameter, starting at 1.  Otherwise the n'th
+							///< placeholder in the statement is the n'th parameter.
+	char const	*concat_open;			//!< Start of an expression which concatenates strings.
+	char const	*concat_sep;			//!< What goes between the strings.
+	char const	*type_text;			//!< Name of the type to cast a parameter to for it to
+							///< be concatenated.
+	char const	*type_int;			//!< Type for signed integers of up to 64 bits.
+	char const	*type_numeric;			//!< Type for unsigned 64 bit integers.
+	char const	*type_double;			//!< Type for floating point numbers.
+
+	bool		backslash;			//!< Backslash is an escape in all string literals.
+	bool		estring;			//!< E'...' is a string literal with backslash escapes.
+	bool		dquote_string;			//!< "..." is a string literal and not an identifier.
+	bool		backtick;			//!< `...` is a quoted identifier.
+	bool		bracket;			//!< [...] is a quoted identifier.
+	bool		hash_comment;			//!< # starts a comment which runs to the end of the line.
+	bool		dollar_quote;			//!< $tag$...$tag$ is a string literal.
+} rlm_sql_dialect_t;
 
 /** Retrieve errors from the last query operation
  *
@@ -215,6 +244,9 @@ typedef struct {
 	module_t	common;				//!< Common fields for all loadable modules.
 
 	int		flags;
+
+	rlm_sql_dialect_t const	*dialect;		//!< How to write prepared queries, if the driver has
+							///< #RLM_SQL_PREPARED_QUERIES.
 
 	unlang_function_with_result_t	sql_query_resume;		//!< Callback run after an SQL trunk query is run.
 	unlang_function_with_result_t	sql_select_query_resume;	//!< Callback run after an SQL select trunk query is run.

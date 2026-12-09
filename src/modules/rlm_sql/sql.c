@@ -241,13 +241,27 @@ typedef enum {
 
 /** The most parameters a prepared query can have
  *
- * This is the limit of the PostgreSQL protocol, which is the only user of $n placeholders so far.
+ * This is the limit of the PostgreSQL and MySQL protocols.
  */
 #define SQL_QUERY_PARAMS_MAX	65535
 
-/** The most text a parameter adds to a query: (' || CAST($65535 AS TEXT) || E')
+/** The most text a parameter adds to a query, i.e. CONCAT(', CAST(?65535 AS DOUBLE PRECISION), E')
  */
-#define SQL_QUERY_PARAM_LEN	48
+#define SQL_QUERY_PARAM_LEN	64
+
+/** Write the placeholder for a parameter
+ *
+ * @return the length of the placeholder.
+ */
+static inline size_t sql_placeholder(char *out, rlm_sql_dialect_t const *dialect, unsigned int n)
+{
+	if (!dialect->numbered) {
+		*out = dialect->placeholder;
+		return 1;
+	}
+
+	return snprintf(out, 8, "%c%u", dialect->placeholder, n);
+}
 
 static inline bool sql_ident_char(char c)
 {
@@ -327,17 +341,17 @@ static int sql_query_segments(TALLOC_CTX *ctx, sql_query_segs_t *segs, rlm_sql_t
 			case FR_TYPE_INT16:
 			case FR_TYPE_INT32:
 			case FR_TYPE_INT64:
-				cast = "BIGINT";
+				cast = inst->driver->dialect->type_int;
 				break;
 
 			case FR_TYPE_UINT64:
 			case FR_TYPE_SIZE:
-				cast = "NUMERIC";
+				cast = inst->driver->dialect->type_numeric;
 				break;
 
 			case FR_TYPE_FLOAT32:
 			case FR_TYPE_FLOAT64:
-				cast = "DOUBLE PRECISION";
+				cast = inst->driver->dialect->type_double;
 				break;
 
 			default:
@@ -434,6 +448,8 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 	size_t			skip = 0;		/* Text at the start of the next segment to ignore */
 	bool			placed = false;		/* The placeholder for the next parameter has been written */
 	bool			estring = false;	/* String literal uses backslash escapes */
+	char			quote = '\'';		/* What ends the current string literal or identifier */
+	rlm_sql_dialect_t const	*dialect = inst->driver->dialect;
 	char const		*tag = NULL;		/* Delimiter of the current dollar quoted string */
 	size_t			tag_len = 0;
 
@@ -490,15 +506,19 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 					goto error;
 				}
 				if (seg->cast) {
-					p += snprintf(p, SQL_QUERY_PARAM_LEN, "CAST($%u AS %s)", n, seg->cast);
+					p += sprintf(p, "CAST(");
+					p += sql_placeholder(p, dialect, n);
+					p += sprintf(p, " AS %s)", seg->cast);
 				} else {
-					p += snprintf(p, SQL_QUERY_PARAM_LEN, "$%u", n);
+					p += sql_placeholder(p, dialect, n);
 				}
 				break;
 
 			case SQL_LEX_STRING:
-				p += snprintf(p, SQL_QUERY_PARAM_LEN, "' || CAST($%u AS TEXT) || %s'",
-					      n, estring ? "E" : "");
+				p += sprintf(p, "%c%sCAST(", quote, dialect->concat_sep);
+				p += sql_placeholder(p, dialect, n);
+				p += sprintf(p, " AS %s)%s%s%c", dialect->type_text, dialect->concat_sep,
+					     (estring && !dialect->backslash) ? "E" : "", quote);
 				break;
 
 			default:
@@ -523,8 +543,20 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 				size_t		prefix = 0;
 				bool		closed = false;
 
-				if (*q == '"') {
+				if (((*q == '"') && !dialect->dquote_string) || ((*q == '`') && dialect->backtick)) {
+					quote = *q;
 					state = SQL_LEX_IDENT;
+					break;
+				}
+
+				if ((*q == '[') && dialect->bracket) {
+					quote = ']';
+					state = SQL_LEX_IDENT;
+					break;
+				}
+
+				if ((*q == '#') && dialect->hash_comment) {
+					state = SQL_LEX_COMMENT_LINE;
 					break;
 				}
 
@@ -545,7 +577,7 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 				 *	$$ or $tag$.  $1 is not a tag, and neither is the
 				 *	end of a word.
 				 */
-				if ((*q == '$') && ((p == buff) || !sql_ident_char(p[-1]))) {
+				if (dialect->dollar_quote && (*q == '$') && ((p == buff) || !sql_ident_char(p[-1]))) {
 					r = q + 1;
 					if ((r < end) && !isdigit((uint8_t) *r)) {
 						while ((r < end) && (isalnum((uint8_t) *r) || (*r == '_'))) r++;
@@ -561,21 +593,24 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 					}
 				}
 
-				if (*q != '\'') break;
+				if ((*q != '\'') && !((*q == '"') && dialect->dquote_string)) break;
+				quote = *q;
 
 				/*
 				 *	Start of a string literal.  Does it have a prefix,
 				 *	i.e. E'', N'', B'', X'' or U&''?  A longer word is
 				 *	a keyword with no space after it.
 				 */
-				estring = false;
+				estring = dialect->backslash;
 				while ((word > buff) && sql_ident_char(word[-1])) word--;
 				if ((p - word) == 1) {
 					switch (*word) {
 					case 'e':
 					case 'E':
+						if (!dialect->estring) break;
 						estring = true;
-						FALL_THROUGH;
+						prefix = 1;
+						break;
 
 					case 'b':
 					case 'B':
@@ -604,8 +639,8 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 						r++;
 						continue;
 					}
-					if (*r != '\'') continue;
-					if (((r + 1) < end) && (r[1] == '\'')) {
+					if (*r != quote) continue;
+					if (((r + 1) < end) && (r[1] == quote)) {
 						r++;
 						continue;
 					}
@@ -627,10 +662,10 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 				if (((q + 1) == end) && (word == p) && !prefix && ((i + 2) < segs.num)) {
 					sql_query_seg_t *after = &segs.seg[i + 2];
 
-					if ((after->str[0] == '\'') &&
+					if ((after->str[0] == quote) &&
 					    ((after->len == 1) ||
-					     ((after->str[1] != '\'') && !sql_ident_char(after->str[1])))) {
-						p += snprintf(p, SQL_QUERY_PARAM_LEN, "$%u", n + 1);
+					     ((after->str[1] != quote) && !sql_ident_char(after->str[1])))) {
+						p += sql_placeholder(p, dialect, n + 1);
 						placed = true;
 						skip = 1;
 						goto next;
@@ -642,9 +677,13 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 				 *	needs to be in brackets so that an operator which
 				 *	follows the literal applies to all of it, i.e. '...'::inet
 				 */
-				memmove(p - prefix + 1, p - prefix, prefix);
-				p[-((ssize_t) prefix)] = '(';
-				p++;
+				{
+					size_t open_len = strlen(dialect->concat_open);
+
+					memmove(p - prefix + open_len, p - prefix, prefix);
+					memcpy(p - prefix, dialect->concat_open, open_len);
+					p += open_len;
+				}
 				state = SQL_LEX_STRING;
 			}
 				break;
@@ -654,8 +693,8 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 					*p++ = *q++;
 					break;
 				}
-				if (*q != '\'') break;
-				if (((q + 1) < end) && (q[1] == '\'')) {
+				if (*q != quote) break;
+				if (((q + 1) < end) && (q[1] == quote)) {
 					*p++ = *q++;
 					break;
 				}
@@ -665,7 +704,7 @@ fr_value_box_t *sql_query_prepare(TALLOC_CTX *ctx, char const ***params, rlm_sql
 				continue;
 
 			case SQL_LEX_IDENT:
-				if (*q == '"') state = SQL_LEX_NORMAL;
+				if (*q == quote) state = SQL_LEX_NORMAL;
 				break;
 
 			case SQL_LEX_DOLLAR:
@@ -988,19 +1027,33 @@ unlang_action_t sql_get_map_list(unlang_result_t *p_result, request_t *request, 
  * means the same thing whatever "standard_conforming_strings" is set to, and keeps the query
  * on one line.
  */
-static void sql_query_log_param(fr_sbuff_t *out, char const *param)
+static void sql_query_log_param(fr_sbuff_t *out, rlm_sql_dialect_t const *dialect, char const *param)
 {
 	char const	*q;
-	bool		estring = false;
+	bool		estring = dialect->backslash;
 
-	for (q = param; *q; q++) {
+	/*
+	 *	Where there are no backslash escapes, the value is written as it
+	 *	is, with only the quotes doubled.
+	 */
+	if (!dialect->backslash && !dialect->estring) {
+		(void) fr_sbuff_in_char(out, '\'');
+		for (q = param; *q; q++) {
+			if (*q == '\'') (void) fr_sbuff_in_char(out, '\'');
+			(void) fr_sbuff_in_char(out, *q);
+		}
+		(void) fr_sbuff_in_char(out, '\'');
+		return;
+	}
+
+	for (q = param; !estring && *q; q++) {
 		if ((*q == '\\') || ((uint8_t) *q < 0x20) || (*q == 0x7f)) {
 			estring = true;
 			break;
 		}
 	}
 
-	if (estring) (void) fr_sbuff_in_char(out, 'E');
+	if (estring && !dialect->backslash) (void) fr_sbuff_in_char(out, 'E');
 	(void) fr_sbuff_in_char(out, '\'');
 	for (q = param; *q; q++) {
 		switch (*q) {
@@ -1009,23 +1062,23 @@ static void sql_query_log_param(fr_sbuff_t *out, char const *param)
 			break;
 
 		case '\\':
-			(void) fr_sbuff_in_strcpy(out, "\\\\");
+			(void) fr_sbuff_in_strcpy(out, estring ? "\\\\" : "\\");
 			break;
 
 		case '\n':
-			(void) fr_sbuff_in_strcpy(out, "\\n");
+			(void) fr_sbuff_in_strcpy(out, estring ? "\\n" : "\n");
 			break;
 
 		case '\r':
-			(void) fr_sbuff_in_strcpy(out, "\\r");
+			(void) fr_sbuff_in_strcpy(out, estring ? "\\r" : "\r");
 			break;
 
 		case '\t':
-			(void) fr_sbuff_in_strcpy(out, "\\t");
+			(void) fr_sbuff_in_strcpy(out, estring ? "\\t" : "\t");
 			break;
 
 		default:
-			if (((uint8_t) *q < 0x20) || (*q == 0x7f)) {
+			if (estring && !dialect->backslash && (((uint8_t) *q < 0x20) || (*q == 0x7f))) {
 				(void) fr_sbuff_in_sprintf(out, "\\x%02x", (uint8_t) *q);
 				break;
 			}
@@ -1051,7 +1104,8 @@ static void sql_query_log_param(fr_sbuff_t *out, char const *param)
  * @param[in] params	talloc array of the parameters.
  * @return the query, with values in it.
  */
-static char *sql_query_log_expand(TALLOC_CTX *ctx, char const *query, char const **params)
+static char *sql_query_log_expand(TALLOC_CTX *ctx, rlm_sql_dialect_t const *dialect, char const *query,
+				  char const **params)
 {
 	fr_sbuff_t			sbuff;
 	fr_sbuff_uctx_talloc_t		tctx;
@@ -1062,21 +1116,37 @@ static char *sql_query_log_expand(TALLOC_CTX *ctx, char const *query, char const
 	char const			*tag = NULL;
 	size_t				tag_len = 0;
 	int				depth = 0;
+	char				quote = '\'';
+	size_t				next = 0;		/* Next parameter, if they're not numbered */
 
 	MEM(fr_sbuff_init_talloc(ctx, &sbuff, &tctx, (end - query) + 64, SIZE_MAX));
 
 	while (q < end) {
 		switch (state) {
 		case SQL_LEX_NORMAL:
-			if (*q == '"') {
+			if (((*q == '"') && !dialect->dquote_string) || ((*q == '`') && dialect->backtick)) {
+				quote = *q;
 				state = SQL_LEX_IDENT;
 				break;
 			}
 
-			if (*q == '\'') {
-				estring = (q > query) && ((q[-1] == 'e') || (q[-1] == 'E')) &&
-					  (((q - query) == 1) || !sql_ident_char(q[-2]));
+			if ((*q == '[') && dialect->bracket) {
+				quote = ']';
+				state = SQL_LEX_IDENT;
+				break;
+			}
+
+			if ((*q == '\'') || (*q == '"')) {
+				quote = *q;
+				estring = dialect->backslash ||
+					  (dialect->estring && (q > query) && ((q[-1] == 'e') || (q[-1] == 'E')) &&
+					   (((q - query) == 1) || !sql_ident_char(q[-2])));
 				state = SQL_LEX_STRING;
+				break;
+			}
+
+			if ((*q == '#') && dialect->hash_comment) {
+				state = SQL_LEX_COMMENT_LINE;
 				break;
 			}
 
@@ -1092,18 +1162,31 @@ static char *sql_query_log_expand(TALLOC_CTX *ctx, char const *query, char const
 				break;
 			}
 
-			if ((*q != '$') || ((q > query) && sql_ident_char(q[-1]))) break;
-
-			if (isdigit((uint8_t) q[1])) {
-				char		*r;
-				unsigned long	n = strtoul(q + 1, &r, 10);
-
-				if ((n >= 1) && (n <= num)) {
-					sql_query_log_param(&sbuff, params[n - 1]);
-					q = r;
-					continue;
+			if (*q == dialect->placeholder) {
+				if (!dialect->numbered) {
+					if (next < num) {
+						sql_query_log_param(&sbuff, dialect, params[next++]);
+						q++;
+						continue;
+					}
+					break;
 				}
-			} else {
+
+				if (isdigit((uint8_t) q[1]) && ((q == query) || !sql_ident_char(q[-1]))) {
+					char		*r;
+					unsigned long	n = strtoul(q + 1, &r, 10);
+
+					if ((n >= 1) && (n <= num)) {
+						sql_query_log_param(&sbuff, dialect, params[n - 1]);
+						q = r;
+						continue;
+					}
+				}
+			}
+
+			if (!dialect->dollar_quote || (*q != '$') || ((q > query) && sql_ident_char(q[-1]))) break;
+
+			if (!isdigit((uint8_t) q[1])) {
 				char const *r = q + 1;
 
 				while (isalnum((uint8_t) *r) || (*r == '_')) r++;
@@ -1123,8 +1206,8 @@ static char *sql_query_log_expand(TALLOC_CTX *ctx, char const *query, char const
 				(void) fr_sbuff_in_char(&sbuff, *q++);
 				break;
 			}
-			if (*q != '\'') break;
-			if (q[1] == '\'') {
+			if (*q != quote) break;
+			if (q[1] == quote) {
 				(void) fr_sbuff_in_char(&sbuff, *q++);
 				break;
 			}
@@ -1132,7 +1215,7 @@ static char *sql_query_log_expand(TALLOC_CTX *ctx, char const *query, char const
 			break;
 
 		case SQL_LEX_IDENT:
-			if (*q == '"') state = SQL_LEX_NORMAL;
+			if (*q == quote) state = SQL_LEX_NORMAL;
 			break;
 
 		case SQL_LEX_DOLLAR:
@@ -1181,7 +1264,9 @@ void rlm_sql_query_log(rlm_sql_t const *inst, char const *filename, char const *
 	char *expanded = NULL;
 	bool failed = false;	/* Write the log message outside of the critical region */
 
-	if (params) query = expanded = sql_query_log_expand(NULL, query, params);
+	if (params && inst->driver->dialect) {
+		query = expanded = sql_query_log_expand(NULL, inst->driver->dialect, query, params);
+	}
 
 	fd = exfile_open(inst->ef, filename, 0640, 0, NULL);
 	if (fd < 0) {

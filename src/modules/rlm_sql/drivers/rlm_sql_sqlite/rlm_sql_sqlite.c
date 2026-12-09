@@ -50,10 +50,34 @@ RCSID("$Id$")
 typedef sqlite_int64 sqlite3_int64;
 #endif
 
+/** The most statements which are kept prepared on one connection
+ *
+ * A statement is the text of a query from the configuration, so there are normally only a
+ * few of them.  If a query has data expanded into its text, i.e. with %sql.safe(...), then
+ * each value is a different statement.  Past the limit, the statement which was used longest
+ * ago is finalized to make room for the new one.
+ */
+#define SQL_SQLITE_STMT_MAX	256
+
+/** A statement which has been prepared on a connection
+ *
+ */
+typedef struct {
+	fr_rb_node_t	node;			//!< Entry in the tree of statements for the connection.
+	fr_dlist_t	entry;			//!< Entry in the list of statements, most recently used first.
+	char const	*query;			//!< Text of the statement, which is what identifies it.
+	sqlite3_stmt	*statement;		//!< The prepared statement.
+} rlm_sql_sqlite_stmt_t;
+
 typedef struct {
 	sqlite3 *db;
 	sqlite3_stmt *statement;
 	int col_count;
+
+	fr_rb_tree_t	*stmts;			//!< Statements prepared on this connection.
+	fr_dlist_head_t	stmt_lru;		//!< The statements in #stmts, most recently used first.
+	bool		cached;			//!< #statement is in #stmts, and is reset after it is
+						///< used, instead of being finalized.
 } rlm_sql_sqlite_conn_t;
 
 typedef struct {
@@ -435,6 +459,19 @@ static void _sql_connection_close(UNUSED fr_event_list_t *el, void *h, UNUSED vo
 
 	DEBUG2("Socket destructor called, closing socket");
 
+	/*
+	 *	The database can't be closed while it has prepared statements.
+	 */
+	if (c->stmts) {
+		rlm_sql_sqlite_stmt_t *stmt;
+
+		while ((stmt = fr_dlist_pop_head(&c->stmt_lru))) {
+			(void) sqlite3_finalize(stmt->statement);
+			fr_rb_remove_by_inline_node(c->stmts, &stmt->node);
+			talloc_free(stmt);
+		}
+	}
+
 	if (c->db) {
 		status = sqlite3_close(c->db);
 		if (status != SQLITE_OK) WARN("Got SQLite error when closing socket: %s",
@@ -555,8 +592,18 @@ static sql_rcode_t sql_free_result(fr_sql_query_t *query_ctx, UNUSED rlm_sql_con
 	if (conn->statement) {
 		TALLOC_FREE(query_ctx->row);
 
-		(void) sqlite3_finalize(conn->statement);
+		/*
+		 *	A statement which is kept for the next time the query
+		 *	is run is reset, which also ends its transaction.
+		 */
+		if (conn->cached) {
+			(void) sqlite3_reset(conn->statement);
+			(void) sqlite3_clear_bindings(conn->statement);
+		} else {
+			(void) sqlite3_finalize(conn->statement);
+		}
 		conn->statement = NULL;
+		conn->cached = false;
 		conn->col_count = 0;
 	}
 
@@ -614,6 +661,92 @@ static int sql_affected_rows(fr_sql_query_t *query_ctx,
 
 SQL_TRUNK_CONNECTION_ALLOC
 
+static int8_t sql_stmt_cmp(void const *one, void const *two)
+{
+	rlm_sql_sqlite_stmt_t const *a = one, *b = two;
+
+	return CMP(strcmp(a->query, b->query), 0);
+}
+
+/** Get the prepared statement for a query, and bind the query's parameters to it
+ *
+ * Every query is run as a prepared statement.  The first time a statement is seen on a
+ * connection it is prepared, and after that the prepared statement is reused.  The values
+ * are bound to the statement, and are never part of the text which SQLite parses.
+ *
+ * @return an SQLite status code.
+ */
+static int sql_stmt_get(rlm_sql_sqlite_conn_t *c, fr_sql_query_t *query_ctx)
+{
+	request_t		*request = query_ctx->request;
+	rlm_sql_sqlite_stmt_t	*stmt = NULL;
+	int			num = query_ctx->params ? (int) talloc_array_length(query_ctx->params) : 0;
+	int			i, status;
+	char const		*z_tail;
+
+	if (!c->stmts) {
+		MEM(c->stmts = fr_rb_inline_talloc_alloc(c, rlm_sql_sqlite_stmt_t, node, sql_stmt_cmp, NULL));
+		fr_dlist_talloc_init(&c->stmt_lru, rlm_sql_sqlite_stmt_t, entry);
+	}
+
+	if (ROPTIONAL_ENABLED(RDEBUG_ENABLED2, DEBUG_ENABLED2)) {
+		ROPTIONAL(RDEBUG2, DEBUG2, "Executing prepared query: %pV", query_ctx->query);
+		for (i = 0; i < num; i++) ROPTIONAL(RDEBUG2, DEBUG2, "  ?%d = '%pV'", i + 1,
+						    fr_box_strvalue_buffer(query_ctx->params[i]));
+	}
+
+	(void) fr_rb_find((void **)&stmt, c->stmts, &(rlm_sql_sqlite_stmt_t){ .query = query_ctx->query->vb_strvalue });
+	if (stmt) {
+		fr_dlist_remove(&c->stmt_lru, stmt);
+	} else {
+		if (fr_rb_num_elements(c->stmts) >= SQL_SQLITE_STMT_MAX) {
+			stmt = fr_dlist_pop_tail(&c->stmt_lru);
+			fr_assert(stmt);
+
+			(void) sqlite3_finalize(stmt->statement);
+			fr_rb_remove_by_inline_node(c->stmts, &stmt->node);
+			talloc_free(stmt);
+		}
+
+		MEM(stmt = talloc_zero(c, rlm_sql_sqlite_stmt_t));
+		MEM(stmt->query = talloc_bstrndup(stmt, query_ctx->query->vb_strvalue, query_ctx->query->vb_length));
+
+		status = sqlite3_prepare_v2(c->db, stmt->query, (int) query_ctx->query->vb_length,
+					    &stmt->statement, &z_tail);
+		if ((status != SQLITE_OK) || !stmt->statement) {
+			if (stmt->statement) (void) sqlite3_finalize(stmt->statement);
+			talloc_free(stmt);
+			return status;
+		}
+
+		if (fr_rb_insert(c->stmts, stmt) != 0) {
+			(void) sqlite3_finalize(stmt->statement);
+			talloc_free(stmt);
+			return SQLITE_NOMEM;
+		}
+	}
+	fr_dlist_insert_head(&c->stmt_lru, stmt);
+
+	/*
+	 *	The parameters are all bound as text.  SQLite takes a copy, as a
+	 *	SELECT isn't run until its first row is fetched, and the caller
+	 *	may have freed the query by then.
+	 */
+	for (i = 0; i < num; i++) {
+		status = sqlite3_bind_text(stmt->statement, i + 1, query_ctx->params[i], -1, SQLITE_TRANSIENT);
+		if (status != SQLITE_OK) {
+			(void) sqlite3_reset(stmt->statement);
+			(void) sqlite3_clear_bindings(stmt->statement);
+			return status;
+		}
+	}
+
+	c->statement = stmt->statement;
+	c->cached = true;
+
+	return SQLITE_OK;
+}
+
 CC_NO_UBSAN(function) /* UBSAN: false positive - public vs private connection_t trips --fsanitize=function*/
 static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t *tconn,
 				  connection_t *conn, UNUSED void *uctx)
@@ -623,7 +756,6 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 	request_t		*request;
 	fr_sql_query_t		*query_ctx;
 	int			status;
-	char const		*z_tail;
 
 	if (trunk_connection_pop_request(&treq, tconn) != 0) return;
 	if (!treq) return;
@@ -632,9 +764,7 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 	request = query_ctx->request;
 	query_ctx->tconn = tconn;
 
-	ROPTIONAL(RDEBUG2, DEBUG2, "Executing query: %pV", query_ctx->query);
-	status = sqlite3_prepare_v2(sql_conn->db, query_ctx->query->vb_strvalue, (int)query_ctx->query->vb_length,
-				    &sql_conn->statement, &z_tail);
+	status = sql_stmt_get(sql_conn, query_ctx);
 	query_ctx->rcode = sql_check_error(sql_conn->db, status);
 	if (query_ctx->rcode != RLM_SQL_OK) {
 	error:
@@ -653,8 +783,10 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 		status = sqlite3_step(sql_conn->statement);
 		query_ctx->rcode = sql_check_error(sql_conn->db, status);
 		if (query_ctx->rcode == RLM_SQL_ERROR) {
-			(void) sqlite3_finalize(sql_conn->statement);
+			(void) sqlite3_reset(sql_conn->statement);
+			(void) sqlite3_clear_bindings(sql_conn->statement);
 			sql_conn->statement = NULL;
+			sql_conn->cached = false;
 			goto error;
 		}
 	}
@@ -827,7 +959,19 @@ rlm_sql_driver_t rlm_sql_sqlite = {
 		.onload				= mod_load,
 		.instantiate			= mod_instantiate
 	},
-	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY,
+	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY | RLM_SQL_PREPARED_QUERIES,
+	.dialect			= &(rlm_sql_dialect_t){
+		.placeholder = '?',
+		.numbered = true,
+		.concat_open = "(",
+		.concat_sep = " || ",
+		.type_text = "TEXT",
+		.type_int = "INTEGER",
+		.type_numeric = "NUMERIC",
+		.type_double = "REAL",
+		.backtick = true,
+		.bracket = true
+	},
 	.sql_query_resume		= sql_query_resume,
 	.sql_select_query_resume	= sql_query_resume,
 	.sql_affected_rows		= sql_affected_rows,

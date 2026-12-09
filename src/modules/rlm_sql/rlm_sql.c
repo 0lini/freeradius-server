@@ -284,7 +284,7 @@ int submodule_parse(TALLOC_CTX *ctx, void *out, void *parent, CONF_ITEM *ci, con
 	 *	If the driver can run prepared queries, then that's how
 	 *	all queries are run.  It isn't an option.
 	 */
-	inst->config.prepared = (inst->driver->flags & RLM_SQL_PREPARED_QUERIES) != 0;
+	inst->config.prepared = ((inst->driver->flags & RLM_SQL_PREPARED_QUERIES) != 0) && inst->driver->dialect;
 
 	return 0;
 }

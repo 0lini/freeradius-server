@@ -1162,6 +1162,18 @@ rlm_sql_driver_t rlm_sql_postgresql = {
 		.instantiate			= mod_instantiate
 	},
 	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY | RLM_SQL_PREPARED_QUERIES,
+	.dialect			= &(rlm_sql_dialect_t){
+		.placeholder = '$',
+		.numbered = true,
+		.concat_open = "(",
+		.concat_sep = " || ",
+		.type_text = "TEXT",
+		.type_int = "BIGINT",
+		.type_numeric = "NUMERIC",
+		.type_double = "DOUBLE PRECISION",
+		.estring = true,
+		.dollar_quote = true
+	},
 	.sql_query_resume		= sql_query_resume,
 	.sql_select_query_resume	= sql_query_resume,
 	.sql_fields			= sql_fields,
