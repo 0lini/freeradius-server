@@ -1,0 +1,14 @@
+#
+#  Input packet
+#
+Packet-Type = Access-Request
+User-Name = "user'prepared"
+User-Password = "pass'word"
+NAS-IP-Address = 1.2.3.4
+NAS-Port = 17
+
+#
+#  Expected answer
+#
+Packet-Type == Access-Accept
+Idle-Timeout == 3600

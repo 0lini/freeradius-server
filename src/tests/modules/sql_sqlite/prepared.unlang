@@ -1,0 +1,114 @@
+#
+#  Queries are run as prepared queries.  The values which are expanded
+#  into them are sent to the database as parameters, so nothing has to
+#  escape them.
+#
+#  A value which was assigned from a string in the configuration is
+#  trusted, and is part of the text of the query, so the names here are
+#  created from expansions.
+#
+string name
+string other
+
+name := %str.lower("USER'PREPARED")
+other := %str.lower("NOBODY' OR '1' = '1")
+
+#
+#  Clear out old data
+#
+%sql("${delete_from_radcheck} '%{name}'")
+%sql("${delete_from_radreply} '%{name}'")
+
+if (%sql("${insert_into_radcheck} ('%{name}', 'Password.Cleartext', ':=', '%{User-Password}')") != "1") {
+	test_fail
+}
+
+if (%sql("${insert_into_radreply} ('%{name}', 'Idle-Timeout', ':=', '3600')") != "1") {
+	test_fail
+}
+
+#
+#  The value has a quote in it, and comes back as it went in.
+#
+if (%sql("SELECT value FROM radcheck WHERE username = '%{name}'") != "pass'word") {
+	test_fail
+}
+
+#
+#  Parameters are data.  If this were pasted into the query it
+#  would match every row in the table.
+#
+if (%sql("SELECT count(*) FROM radcheck WHERE username = '%{other}'") != "0") {
+	test_fail
+}
+
+#
+#  A value which is a part of a string.
+#
+if (%sql("SELECT count(*) FROM radcheck WHERE username = 'nobody%{name}'") != "0") {
+	test_fail
+}
+
+if (%sql("SELECT count(*) FROM radreply WHERE username = '%{name}' AND value = '%{NAS-Port + 3583}'") != "1") {
+	test_fail
+}
+
+if (%sql("SELECT count(*) FROM radreply WHERE username = '%{name}' AND value = '3%{NAS-Port + 583}'") != "1") {
+	test_fail
+}
+
+#
+#  A number which isn't in quotes.
+#
+if (%sql("SELECT count(*) FROM radcheck WHERE username = '%{name}' AND id > %{NAS-Port - 17}") != "1") {
+	test_fail
+}
+
+if (%sql.modify("UPDATE radreply SET value = '%{NAS-Port + 3583}' WHERE username = '%{name}' AND attribute = 'Idle-Timeout'") != 1) {
+	test_fail
+}
+
+#
+#  The same statement again, with a different value.
+#
+if (%sql("SELECT value FROM radcheck WHERE username = '%{other}'") != "") {
+	test_fail
+}
+
+if (%sql("SELECT value FROM radcheck WHERE username = '%{name}'") != "pass'word") {
+	test_fail
+}
+
+#
+#  And "map".
+#
+map sql "SELECT attribute, value FROM radreply WHERE username = '%{name}'" {
+	control.Filter-Id := 'attribute'
+	control.Idle-Timeout := 'value'
+}
+
+if (control.Filter-Id != "Idle-Timeout") {
+	test_fail
+}
+
+if (control.Idle-Timeout != 3600) {
+	test_fail
+}
+
+#
+#  The queries in the module configuration.
+#
+sql
+if !(updated) {
+	test_fail
+}
+
+if (control.Password.Cleartext != "pass'word") {
+	test_fail
+}
+
+if (reply.Idle-Timeout != 3600) {
+	test_fail
+}
+
+test_pass

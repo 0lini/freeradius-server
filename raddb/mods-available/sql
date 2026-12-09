@@ -211,9 +211,9 @@ sql {
 	#  Prepared queries::
 	#
 	#  Drivers which support it run every query as a prepared query.
-	#  Currently that is the `postgresql` driver.  It is not an option:
-	#  the driver never sends a query to the database as text with values
-	#  in it.
+	#  Currently those are the `mysql`, `postgresql` and `sqlite` drivers.
+	#  It is not an option: those drivers do not send a query to the
+	#  database as text with values in it.
 	#
 	#  The text of the query is sent to the database once for each
 	#  connection, as a prepared statement.  The expansions are sent
@@ -242,10 +242,17 @@ sql {
 	#    are for the other drivers.
 	#  * An expansion in quotes is given the type the database expects at
 	#    that point in the query.  Where there isn't one, e.g.
-	#    `INTERVAL '%{...}'`, add a cast instead: `'%{...}'::interval`.
+	#    `INTERVAL '%{...}'` in PostgreSQL, add a cast instead:
+	#    `'%{...}'::interval`.
+	#  * A parameter is a value in an expression.  It cannot be used where
+	#    the database only accepts a constant, e.g. `LIMIT %{...}` in MySQL.
 	#  * A query is one statement.  Multiple statements separated by `;`
-	#    cannot be prepared, and are rejected by the database.  That
-	#    includes `open_query`.
+	#    cannot be prepared.  PostgreSQL and MySQL reject them, and SQLite
+	#    runs the first one.  For PostgreSQL that includes `open_query`.
+	#  * MySQL cannot prepare a few administrative commands.  One of those
+	#    is sent as text, as long as it has no expansions in it.
+	#  * For MySQL, the `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` SQL modes
+	#    are assumed to be off, as they are by default.
 	#  * If an attribute in a query is missing from the request, the
 	#    statement is different from the one when it is present.  Up to 256
 	#    statements are prepared on each connection, after which the one
@@ -256,7 +263,7 @@ sql {
 	#    them as string literals, so the log can be read and replayed.  A
 	#    logged query does the same thing as the one which was run, but is
 	#    not the text which was sent to the database, e.g. a number is
-	#    logged as `CAST('123' AS BIGINT)`.
+	#    logged as `CAST('123' AS BIGINT)` for PostgreSQL.
 	#  * Connection poolers which share a database session between
 	#    clients need to support prepared statements.
 	#

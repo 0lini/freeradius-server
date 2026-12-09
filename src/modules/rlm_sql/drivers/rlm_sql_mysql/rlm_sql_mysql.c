@@ -65,10 +65,57 @@ static fr_table_num_sorted_t const server_warnings_table[] = {
 };
 static size_t server_warnings_table_len = NUM_ELEMENTS(server_warnings_table);
 
+/** The most statements which are kept prepared on one connection
+ *
+ * A statement is the text of a query from the configuration, so there are normally only a
+ * few of them.  If a query has data expanded into its text, i.e. with %sql.safe(...), then
+ * each value is a different statement.  The limit stops those filling the memory of the
+ * database server.  Past it, the statement which was used longest ago is closed to make
+ * room for the new one.
+ */
+#define SQL_MYSQL_STMT_MAX	256
+
+/** A statement which has been prepared on a connection
+ *
+ */
+typedef struct {
+	fr_rb_node_t	node;			//!< Entry in the tree of statements for the connection.
+	fr_dlist_t	entry;			//!< Entry in the list of statements, most recently used first.
+	char const	*query;			//!< Text of the statement, which is what identifies it.
+	size_t		len;			//!< Length of the text.
+	MYSQL_STMT	*stmt;			//!< The prepared statement.
+} rlm_sql_mysql_stmt_t;
+
+/** What a connection is waiting for, when it's running a query
+ */
+typedef enum {
+	SQL_MYSQL_OP_NONE = 0,
+	SQL_MYSQL_OP_PREPARE,			//!< The server is preparing the statement for the query.
+	SQL_MYSQL_OP_EXECUTE,			//!< The server is running the prepared statement.
+	SQL_MYSQL_OP_TEXT			//!< The server is running the query as text, because it's
+						///< one which can't be prepared.
+} rlm_sql_mysql_op_t;
+
 typedef struct {
 	MYSQL		db;			//!< Structure representing connection details.
 	MYSQL		*sock;			//!< Connection details as returned by connection init functions.
 	MYSQL_RES	*result;		//!< Result from most recent query.
+
+	fr_rb_tree_t	*stmts;			//!< Statements prepared on this connection.  Prepared
+						///< statements belong to a session, so each connection
+						///< has its own.
+	fr_dlist_head_t	stmt_lru;		//!< The statements in #stmts, most recently used first.
+	rlm_sql_mysql_stmt_t *stmt;		//!< Statement for the current query.  NULL if the query
+						///< is being run as text.
+	bool		stmt_cached;		//!< #stmt is in #stmts.  If it isn't, it's closed when
+						///< the query is finished.
+	bool		reprepared;		//!< The statement for the current query was prepared
+						///< again, after the server rejected the cached one.
+	rlm_sql_mysql_op_t op;			//!< What the current query is waiting for.
+	MYSQL_RES	*meta;			//!< Description of the columns #stmt returns.
+	unsigned int	num_fields;		//!< How many columns #stmt returns.
+	unsigned long	*lengths;		//!< Lengths of the columns in the current row of #stmt.
+	my_bool		*nulls;			//!< Which columns in the current row of #stmt are NULL.
 	connection_t	*conn;			//!< Generic connection structure for this connection.
 	int		fd;			//!< Our fd for this connection's I/O events.
 	int		client_fd;		//!< Socket the client library last reported, for detecting fd changes.
@@ -476,6 +523,24 @@ static void _sql_connection_close(fr_event_list_t *el, void *h, UNUSED void *uct
 	 */
 	sql_mysql_fd_release(c, el);
 
+	/*
+	 *	Statements have to be closed before the connection they belong to.
+	 */
+	if (c->stmt && !c->stmt_cached) {
+		if (c->stmt->stmt) mysql_stmt_close(c->stmt->stmt);
+		TALLOC_FREE(c->stmt);
+	}
+	if (c->meta) mysql_free_result(c->meta);
+	if (c->stmts) {
+		rlm_sql_mysql_stmt_t *stmt;
+
+		while ((stmt = fr_dlist_pop_head(&c->stmt_lru))) {
+			if (stmt->stmt) mysql_stmt_close(stmt->stmt);
+			fr_rb_remove_by_inline_node(c->stmts, &stmt->node);
+			talloc_free(stmt);
+		}
+	}
+
 	mysql_close(&c->db);
 	c->query_ctx = NULL;
 	talloc_free(h);
@@ -588,6 +653,8 @@ static int sql_num_rows(fr_sql_query_t *query_ctx, UNUSED rlm_sql_config_t const
 {
 	rlm_sql_mysql_conn_t *conn = talloc_get_type_abort(query_ctx->tconn->conn->h, rlm_sql_mysql_conn_t);
 
+	if (conn->stmt) return conn->num_fields ? mysql_stmt_num_rows(conn->stmt->stmt) : 0;
+
 	if (conn->result) return mysql_num_rows(conn->result);
 
 	return 0;
@@ -600,6 +667,17 @@ static sql_rcode_t sql_fields(char const **out[], fr_sql_query_t *query_ctx, UNU
 	unsigned int	fields, i;
 	MYSQL_FIELD	*field_info;
 	char const	**names;
+
+	if (conn->stmt) {
+		fields = conn->num_fields;
+		if (fields == 0) return RLM_SQL_ERROR;
+
+		if (!conn->meta) conn->meta = mysql_stmt_result_metadata(conn->stmt->stmt);
+		if (!conn->meta) return RLM_SQL_ERROR;
+
+		field_info = mysql_fetch_fields(conn->meta);
+		goto names;
+	}
 
 	/*
 	 *	Use our internal function to abstract out the API call.
@@ -614,6 +692,7 @@ static sql_rcode_t sql_fields(char const **out[], fr_sql_query_t *query_ctx, UNU
 	 * 	Hints that we don't have to free field_info.
 	 */
 	field_info = mysql_fetch_fields(conn->result);
+names:
 	if (!field_info) return RLM_SQL_ERROR;
 
 	MEM(names = talloc_array(query_ctx, char const *, fields));
@@ -632,6 +711,59 @@ static unlang_action_t sql_fetch_row(unlang_result_t *p_result, UNUSED request_t
 	int			ret;
 	unsigned int		num_fields, i;
 	unsigned long		*field_lens;
+
+	/*
+	 *	Rows of a prepared statement.  The columns are bound with no
+	 *	buffers, which tells us how long each value is, and then each
+	 *	one is fetched as a string into a buffer of the right size.
+	 */
+	if (conn->stmt) {
+		MYSQL_STMT *stmt = conn->stmt->stmt;
+
+		TALLOC_FREE(query_ctx->row);
+
+		if (!conn->num_fields || !conn->lengths) {
+			query_ctx->rcode = RLM_SQL_NO_MORE_ROWS;
+			RETURN_UNLANG_OK;
+		}
+
+		ret = mysql_stmt_fetch(stmt);
+		if (ret == MYSQL_NO_DATA) {
+			query_ctx->rcode = RLM_SQL_NO_MORE_ROWS;
+			RETURN_UNLANG_OK;
+		}
+		if (ret == 1) {
+			query_ctx->rcode = sql_check_error(conn->sock, mysql_stmt_errno(stmt));
+			if (query_ctx->rcode == RLM_SQL_OK) query_ctx->rcode = RLM_SQL_ERROR;
+			RETURN_UNLANG_FAIL;
+		}
+
+		MEM(query_ctx->row = talloc_zero_array(query_ctx, char *, conn->num_fields + 1));
+		for (i = 0; i < conn->num_fields; i++) {
+			MYSQL_BIND	bind;
+			unsigned long	len = conn->lengths[i];
+
+			if (conn->nulls[i]) continue;
+
+			MEM(query_ctx->row[i] = talloc_zero_array(query_ctx->row, char, len + 1));
+			talloc_set_type(query_ctx->row[i], char);
+			if (len == 0) continue;
+
+			memset(&bind, 0, sizeof(bind));
+			bind.buffer_type = MYSQL_TYPE_STRING;
+			bind.buffer = query_ctx->row[i];
+			bind.buffer_length = len + 1;
+			bind.length = &len;
+
+			if (mysql_stmt_fetch_column(stmt, &bind, i, 0) != 0) {
+				query_ctx->rcode = RLM_SQL_ERROR;
+				RETURN_UNLANG_FAIL;
+			}
+		}
+
+		query_ctx->rcode = RLM_SQL_OK;
+		RETURN_UNLANG_OK;
+	}
 
 	/*
 	 *  Check pointer before de-referencing it.
@@ -700,6 +832,12 @@ static sql_rcode_t sql_free_result(fr_sql_query_t *query_ctx, UNUSED rlm_sql_con
 		mysql_free_result(conn->result);
 		conn->result = NULL;
 	}
+	if (conn->meta) {
+		mysql_free_result(conn->meta);
+		conn->meta = NULL;
+	}
+	TALLOC_FREE(conn->lengths);
+	TALLOC_FREE(conn->nulls);
 	TALLOC_FREE(query_ctx->row);
 
 	return RLM_SQL_OK;
@@ -807,6 +945,14 @@ static size_t sql_error(TALLOC_CTX *ctx, sql_log_entry_t out[], size_t outlen,
 	if (error && (error[0] != '\0')) {
 		error = talloc_typed_asprintf(ctx, "ERROR %u (%s): %s", mysql_errno(conn->sock), error,
 					      mysql_sqlstate(conn->sock));
+
+	/*
+	 *	Some errors are only recorded on the prepared statement.
+	 */
+	} else if (conn->stmt && conn->stmt->stmt && mysql_stmt_errno(conn->stmt->stmt)) {
+		error = talloc_typed_asprintf(ctx, "ERROR %u (%s): %s", mysql_stmt_errno(conn->stmt->stmt),
+					      mysql_stmt_error(conn->stmt->stmt),
+					      mysql_stmt_sqlstate(conn->stmt->stmt));
 	} else {
 		error = NULL;
 	}
@@ -888,6 +1034,35 @@ static sql_rcode_t sql_finish_query(fr_sql_query_t *query_ctx, rlm_sql_config_t 
 	}
 
 	/*
+	 *	The query was run as a prepared statement.  Discard whatever
+	 *	is left of its results, so that the statement and the
+	 *	connection can be used again.
+	 */
+	if (conn->stmt) {
+		rlm_sql_mysql_stmt_t *stmt = conn->stmt;
+
+		sql_free_result(query_ctx, config);
+
+		if (stmt->stmt) {
+			(void) mysql_stmt_free_result(stmt->stmt);
+			while (mysql_stmt_more_results(stmt->stmt) && (mysql_stmt_next_result(stmt->stmt) == 0)) {
+				(void) mysql_stmt_free_result(stmt->stmt);
+			}
+		}
+
+		if (!conn->stmt_cached) {
+			if (stmt->stmt) mysql_stmt_close(stmt->stmt);
+			talloc_free(stmt);
+		}
+		conn->stmt = NULL;
+		conn->stmt_cached = false;
+		conn->num_fields = 0;
+		conn->op = SQL_MYSQL_OP_NONE;
+
+		return RLM_SQL_OK;
+	}
+
+	/*
 	 *	If there's no result associated with the
 	 *	connection handle, assume the first result in the
 	 *	result set hasn't been retrieved.
@@ -930,6 +1105,8 @@ static int sql_affected_rows(fr_sql_query_t *query_ctx, UNUSED rlm_sql_config_t 
 {
 	rlm_sql_mysql_conn_t *conn = talloc_get_type_abort(query_ctx->tconn->conn->h, rlm_sql_mysql_conn_t);
 
+	if (conn->stmt && conn->stmt->stmt) return mysql_stmt_affected_rows(conn->stmt->stmt);
+
 	return mysql_affected_rows(conn->sock);
 }
 
@@ -970,6 +1147,306 @@ TRUNK_NOTIFY_FUNC(sql_trunk_connection_notify, rlm_sql_mysql_conn_t)
 #undef LOG_PREFIX
 #define LOG_PREFIX log_prefix
 
+static int8_t sql_stmt_cmp(void const *one, void const *two)
+{
+	rlm_sql_mysql_stmt_t const *a = one, *b = two;
+
+	return CMP(strcmp(a->query, b->query), 0);
+}
+
+/** How many parameters a query has
+ *
+ */
+static inline unsigned int sql_num_params(fr_sql_query_t const *query_ctx)
+{
+	return query_ctx->params ? (unsigned int) talloc_array_length(query_ctx->params) : 0;
+}
+
+/** Close a statement which isn't in the connection's tree
+ *
+ */
+static void sql_stmt_free(rlm_sql_mysql_stmt_t *stmt)
+{
+	if (stmt->stmt) mysql_stmt_close(stmt->stmt);
+	talloc_free(stmt);
+}
+
+/** Allocate the statement for a query, which the server will be asked to prepare
+ *
+ * It's added to the connection's tree when it has been prepared.
+ */
+static rlm_sql_mysql_stmt_t *sql_stmt_alloc(rlm_sql_mysql_conn_t *c, fr_sql_query_t *query_ctx)
+{
+	rlm_sql_mysql_stmt_t *stmt;
+
+	MEM(stmt = talloc_zero(c, rlm_sql_mysql_stmt_t));
+	MEM(stmt->query = talloc_bstrndup(stmt, query_ctx->query->vb_strvalue, query_ctx->query->vb_length));
+	stmt->len = query_ctx->query->vb_length;
+	stmt->stmt = mysql_stmt_init(c->sock);
+	if (!stmt->stmt) {
+		talloc_free(stmt);
+		return NULL;
+	}
+
+	return stmt;
+}
+
+/** Bind the parameters of a query to its statement
+ *
+ * The parameters are all sent as strings.  They outlive the query, so the statement can point
+ * to them.
+ *
+ * @return
+ *	- 0 on success.
+ *	- -1 on failure.
+ */
+static int sql_stmt_bind(rlm_sql_mysql_conn_t *c, fr_sql_query_t *query_ctx)
+{
+	unsigned int	i, num = sql_num_params(query_ctx);
+	MYSQL_BIND	*bind;
+	int		ret;
+
+	if (mysql_stmt_param_count(c->stmt->stmt) != num) {
+		fr_strerror_printf("Statement has %lu placeholders, but the query has %u parameters",
+				   mysql_stmt_param_count(c->stmt->stmt), num);
+		return -1;
+	}
+	if (!num) return 0;
+
+	MEM(bind = talloc_zero_array(NULL, MYSQL_BIND, num));
+	for (i = 0; i < num; i++) {
+		bind[i].buffer_type = MYSQL_TYPE_STRING;
+		bind[i].buffer = UNCONST(char *, query_ctx->params[i]);
+		bind[i].buffer_length = talloc_strlen(query_ctx->params[i]);
+	}
+	ret = mysql_stmt_bind_param(c->stmt->stmt, bind) ? -1 : 0;
+	talloc_free(bind);
+
+	return ret;
+}
+
+/** Run, or carry on running, the current query
+ *
+ * Every query is run as a prepared statement.  The first time a statement is seen on a
+ * connection, the server is asked to prepare it, and the statement is run when it has.  After
+ * that the server is only sent the values, and neither parses nor plans the statement again.
+ *
+ * A few administrative commands can't be prepared.  If one of those has no values in it, it's
+ * sent as text.
+ *
+ * @param[in] c		connection the query is running on.
+ * @param[in] query_ctx	the query.
+ * @param[in] cont	the connection is ready for the operation it was waiting on to continue.
+ * @param[out] err	non-zero if the query failed.
+ * @return zero if the query has finished, otherwise what the connection is waiting for.
+ */
+static int sql_query_run(rlm_sql_mysql_conn_t *c, fr_sql_query_t *query_ctx, bool cont, int *err)
+{
+	request_t	*request = query_ctx->request;
+	char const	*log_prefix = c->conn->name;
+
+	*err = 0;
+
+	for (;;) switch (c->op) {
+	case SQL_MYSQL_OP_PREPARE:
+		if (cont) {
+			c->status = mysql_stmt_prepare_cont(err, c->stmt->stmt, c->status);
+		} else {
+			c->status = mysql_stmt_prepare_start(err, c->stmt->stmt, c->stmt->query, c->stmt->len);
+		}
+		if (c->status) return c->status;
+		cont = false;
+
+		if (*err) {
+			if ((mysql_stmt_errno(c->stmt->stmt) != ER_UNSUPPORTED_PS) || sql_num_params(query_ctx)) return 0;
+
+			ROPTIONAL(RDEBUG3, DEBUG3, "Query can't be prepared, running it as text");
+			sql_stmt_free(c->stmt);
+			c->stmt = NULL;
+			c->op = SQL_MYSQL_OP_TEXT;
+			*err = 0;
+			continue;
+		}
+
+		if (fr_rb_num_elements(c->stmts) >= SQL_MYSQL_STMT_MAX) {
+			rlm_sql_mysql_stmt_t *old = fr_dlist_pop_tail(&c->stmt_lru);
+
+			fr_assert(old);
+			fr_rb_remove_by_inline_node(c->stmts, &old->node);
+			sql_stmt_free(old);
+		}
+		if (fr_rb_insert(c->stmts, c->stmt) == 0) {
+			fr_dlist_insert_head(&c->stmt_lru, c->stmt);
+			c->stmt_cached = true;
+		}
+
+		if (sql_stmt_bind(c, query_ctx) < 0) {
+			ROPTIONAL(RPERROR, PERROR, "Failed binding parameters");
+			*err = 1;
+			return 0;
+		}
+		c->op = SQL_MYSQL_OP_EXECUTE;
+		continue;
+
+	case SQL_MYSQL_OP_EXECUTE:
+		if (cont) {
+			c->status = mysql_stmt_execute_cont(err, c->stmt->stmt, c->status);
+		} else {
+			c->status = mysql_stmt_execute_start(err, c->stmt->stmt);
+		}
+		if (c->status) return c->status;
+		cont = false;
+
+		if (*err) {
+			unsigned int sql_errno = mysql_stmt_errno(c->stmt->stmt);
+
+			/*
+			 *	The server can lose a statement we prepared, or refuse to
+			 *	run it because a table it uses was altered.  Forget the
+			 *	statement, and prepare it again, once.
+			 */
+			if (((sql_errno != ER_UNKNOWN_STMT_HANDLER) && (sql_errno != ER_NEED_REPREPARE)) ||
+			    c->reprepared) return 0;
+
+			ROPTIONAL(RDEBUG2, DEBUG2, "Server rejected prepared query, preparing it again");
+			if (c->stmt_cached) {
+				fr_rb_remove_by_inline_node(c->stmts, &c->stmt->node);
+				fr_dlist_remove(&c->stmt_lru, c->stmt);
+				c->stmt_cached = false;
+			}
+			sql_stmt_free(c->stmt);
+
+			c->reprepared = true;
+			c->stmt = sql_stmt_alloc(c, query_ctx);
+			if (!c->stmt) return 0;		/* err is still set */
+
+			*err = 0;
+			c->op = SQL_MYSQL_OP_PREPARE;
+			continue;
+		}
+
+		c->num_fields = mysql_stmt_field_count(c->stmt->stmt);
+		c->op = SQL_MYSQL_OP_NONE;
+		return 0;
+
+	case SQL_MYSQL_OP_TEXT:
+		if (cont) {
+			c->status = mysql_real_query_cont(err, c->sock, c->status);
+		} else {
+			c->status = mysql_real_query_start(err, c->sock, query_ctx->query->vb_strvalue,
+							   query_ctx->query->vb_length);
+		}
+		if (c->status) return c->status;
+
+		c->op = SQL_MYSQL_OP_NONE;
+		return 0;
+
+	default:
+		fr_assert(0);
+		*err = 1;
+		return 0;
+	}
+}
+
+/** Start running a query
+ *
+ * @return zero if the query has finished, otherwise what the connection is waiting for.
+ */
+static int sql_query_start(rlm_sql_mysql_conn_t *c, fr_sql_query_t *query_ctx, int *err)
+{
+	request_t		*request = query_ctx->request;
+	char const		*log_prefix = c->conn->name;
+	rlm_sql_mysql_stmt_t	*stmt = NULL;
+
+	if (!c->stmts) {
+		MEM(c->stmts = fr_rb_inline_talloc_alloc(c, rlm_sql_mysql_stmt_t, node, sql_stmt_cmp, NULL));
+		fr_dlist_talloc_init(&c->stmt_lru, rlm_sql_mysql_stmt_t, entry);
+	}
+
+	/*
+	 *	A query which failed before it was finished.
+	 */
+	if (c->stmt && !c->stmt_cached) sql_stmt_free(c->stmt);
+	c->stmt = NULL;
+	c->stmt_cached = false;
+	c->reprepared = false;
+	c->num_fields = 0;
+
+	if (ROPTIONAL_ENABLED(RDEBUG_ENABLED2, DEBUG_ENABLED2)) {
+		unsigned int i, num = sql_num_params(query_ctx);
+
+		ROPTIONAL(RDEBUG2, DEBUG2, "Executing prepared query: %pV", query_ctx->query);
+		for (i = 0; i < num; i++) ROPTIONAL(RDEBUG2, DEBUG2, "  ?%u = '%pV'", i + 1,
+						    fr_box_strvalue_buffer(query_ctx->params[i]));
+	}
+
+	(void) fr_rb_find((void **)&stmt, c->stmts, &(rlm_sql_mysql_stmt_t){ .query = query_ctx->query->vb_strvalue });
+	if (stmt) {
+		fr_dlist_remove(&c->stmt_lru, stmt);
+		fr_dlist_insert_head(&c->stmt_lru, stmt);
+
+		c->stmt = stmt;
+		c->stmt_cached = true;
+		if (sql_stmt_bind(c, query_ctx) < 0) {
+			ROPTIONAL(RPERROR, PERROR, "Failed binding parameters");
+			*err = 1;
+			return 0;
+		}
+		c->op = SQL_MYSQL_OP_EXECUTE;
+	} else {
+		c->stmt = sql_stmt_alloc(c, query_ctx);
+		if (!c->stmt) {
+			*err = 1;
+			return 0;
+		}
+		c->op = SQL_MYSQL_OP_PREPARE;
+	}
+
+	return sql_query_run(c, query_ctx, false, err);
+}
+
+/** Work out what to do about the current query failing
+ *
+ * An error from the server is on the connection.  Some errors from the client library are
+ * only on the statement, and binding parameters can fail without either of them being set.
+ */
+static sql_rcode_t sql_query_error(rlm_sql_mysql_conn_t *c)
+{
+	unsigned int stmt_errno = (c->stmt && c->stmt->stmt) ? mysql_stmt_errno(c->stmt->stmt) : 0;
+
+	if (!mysql_errno(c->sock) && !stmt_errno) return RLM_SQL_ERROR;
+
+	return sql_check_error(c->sock, (int) stmt_errno);
+}
+
+/** Bind the columns of a statement's result, so that its rows can be fetched
+ *
+ * No buffers are given.  Fetching a row then tells us how long each value in it is.
+ */
+static int sql_stmt_bind_result(rlm_sql_mysql_conn_t *c)
+{
+	MYSQL_BIND	*bind;
+	unsigned int	i;
+	int		ret;
+
+	TALLOC_FREE(c->lengths);
+	TALLOC_FREE(c->nulls);
+	if (!c->num_fields) return 0;
+
+	MEM(c->lengths = talloc_zero_array(c, unsigned long, c->num_fields));
+	MEM(c->nulls = talloc_zero_array(c, my_bool, c->num_fields));
+	MEM(bind = talloc_zero_array(NULL, MYSQL_BIND, c->num_fields));
+	for (i = 0; i < c->num_fields; i++) {
+		bind[i].buffer_type = MYSQL_TYPE_STRING;
+		bind[i].length = &c->lengths[i];
+		bind[i].is_null = &c->nulls[i];
+	}
+	ret = mysql_stmt_bind_result(c->stmt->stmt, bind) ? -1 : 0;
+	talloc_free(bind);
+
+	return ret;
+}
+
 CC_NO_UBSAN(function) /* UBSAN: false positive - public vs private connection_t trips --fsanitize=function*/
 static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t *tconn,
 				  connection_t *conn, UNUSED void *uctx)
@@ -996,8 +1473,7 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 
 	switch (query_ctx->status) {
 	case SQL_QUERY_PREPARED:
-		ROPTIONAL(RDEBUG2, DEBUG2, "Executing query: %pV", query_ctx->query);
-		sql_conn->status = mysql_real_query_start(&err, sql_conn->sock, query_ctx->query->vb_strvalue, query_ctx->query->vb_length);
+		sql_conn->status = sql_query_start(sql_conn, query_ctx, &err);
 		query_ctx->tconn = tconn;
 
 		if (sql_conn->status) {
@@ -1014,7 +1490,7 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 			 *	be a unique key conflict, we run the next query.
 			 */
 			info = mysql_info(sql_conn->sock);
-			query_ctx->rcode = sql_check_error(sql_conn->sock, 0);
+			query_ctx->rcode = sql_query_error(sql_conn);
 			if (info) ERROR("%s", info);
 			switch (query_ctx->rcode) {
 			case RLM_SQL_OK:
@@ -1037,7 +1513,30 @@ static void sql_trunk_request_mux(UNUSED fr_event_list_t *el, trunk_connection_t
 	case SQL_QUERY_RETURNED:
 		ROPTIONAL(RDEBUG2, DEBUG2, "Fetching results");
 		fr_assert(query_ctx->tconn == tconn);
-		sql_conn->status = mysql_store_result_start(&sql_conn->result, sql_conn->sock);
+		if (sql_conn->stmt) {
+			/*
+			 *	Read all of the rows from the server, so that fetching
+			 *	a row doesn't have to wait.
+			 */
+			sql_conn->status = 0;
+			err = 0;
+			if (sql_conn->num_fields) {
+				if (sql_stmt_bind_result(sql_conn) < 0) {
+					err = 1;
+				} else {
+					sql_conn->status = mysql_stmt_store_result_start(&err, sql_conn->stmt->stmt);
+				}
+			}
+			if (!sql_conn->status && err) {
+				query_ctx->rcode = sql_query_error(sql_conn);
+				query_ctx->status = SQL_QUERY_FAILED;
+				trunk_request_signal_fail(treq);
+				if (request) unlang_interpret_mark_runnable(request);
+				return;
+			}
+		} else {
+			sql_conn->status = mysql_store_result_start(&sql_conn->result, sql_conn->sock);
+		}
 
 		if (sql_conn->status) {
 			ROPTIONAL(RDEBUG3, DEBUG3, "Waiting for IO");
@@ -1092,11 +1591,15 @@ static void sql_trunk_request_demux(UNUSED fr_event_list_t *el, UNUSED trunk_con
 
 	switch (query_ctx->status) {
 	case SQL_QUERY_SUBMITTED:
-		sql_conn->status = mysql_real_query_cont(&err, sql_conn->sock, sql_conn->status);
+		sql_conn->status = sql_query_run(sql_conn, query_ctx, true, &err);
 		break;
 
 	case SQL_QUERY_FETCHING_RESULTS:
-		sql_conn->status = mysql_store_result_cont(&sql_conn->result, sql_conn->sock, sql_conn->status);
+		if (sql_conn->stmt) {
+			sql_conn->status = mysql_stmt_store_result_cont(&err, sql_conn->stmt->stmt, sql_conn->status);
+		} else {
+			sql_conn->status = mysql_store_result_cont(&sql_conn->result, sql_conn->sock, sql_conn->status);
+		}
 		break;
 
 	default:
@@ -1132,7 +1635,7 @@ static void sql_trunk_request_demux(UNUSED fr_event_list_t *el, UNUSED trunk_con
 
 	if (err) {
 		info = mysql_info(sql_conn->sock);
-		query_ctx->rcode = sql_check_error(sql_conn->sock, 0);
+		query_ctx->rcode = sql_query_error(sql_conn);
 		if (info) ROPTIONAL(RERROR, ERROR, "%s", info);
 		return;
 	}
@@ -1277,7 +1780,25 @@ rlm_sql_driver_t rlm_sql_mysql = {
 		.config				= driver_config,
 		.instantiate			= mod_instantiate
 	},
-	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY,
+	.flags				= RLM_SQL_RCODE_FLAGS_ALT_QUERY | RLM_SQL_PREPARED_QUERIES,
+	.dialect			= &(rlm_sql_dialect_t){
+		.placeholder = '?',
+		.concat_open = "CONCAT(",
+		.concat_sep = ", ",
+		.type_text = "CHAR",
+		.type_int = "SIGNED",
+		/*
+		 *	Not UNSIGNED.  Subtracting from an unsigned value is an
+		 *	error if the result is negative, which it isn't for the
+		 *	numeric literal that a parameter takes the place of.
+		 */
+		.type_numeric = "DECIMAL(20,0)",
+		.type_double = "DOUBLE",
+		.backslash = true,
+		.dquote_string = true,
+		.backtick = true,
+		.hash_comment = true
+	},
 	.sql_query_resume		= sql_query_resume,
 	.sql_select_query_resume	= sql_select_query_resume,
 	.sql_num_rows			= sql_num_rows,
